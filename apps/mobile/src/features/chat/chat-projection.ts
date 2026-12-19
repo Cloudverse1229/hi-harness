@@ -2,6 +2,7 @@ import type {
   ChatMessage,
   ChatProfile,
   ChatSnapshot,
+  ConversationArtifact,
   ConversationRun,
   ConversationRunSummary,
   JsonValue,
@@ -203,6 +204,18 @@ export function runLinks(messages: readonly ChatMessage[]) {
   const links = new Map<string, string>();
   for (const [runId, message] of last) links.set(message.id, runId);
   return links;
+}
+
+export function groupArtifactsByRun(artifacts: readonly ConversationArtifact[]) {
+  const groups = new Map<string, ConversationArtifact[]>();
+  for (const artifact of artifacts) {
+    const { runId } = artifact;
+    if (!runId) continue;
+    const group = groups.get(runId);
+    if (group) group.push(artifact);
+    else groups.set(runId, [artifact]);
+  }
+  return groups;
 }
 
 export function visibleReplyIds(

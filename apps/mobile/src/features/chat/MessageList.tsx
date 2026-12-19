@@ -27,7 +27,7 @@ import { useLocale } from '../../i18n/locale';
 import { useTheme } from '../../theme/theme';
 import { EmptyState, ErrorState, HaiAvatar, LoadingState, MobileIcon } from '../../ui';
 import type { FailedSendItem } from '../../state/app-state';
-import { runLinks, visibleReplyIds } from './chat-projection';
+import { groupArtifactsByRun, runLinks, visibleReplyIds } from './chat-projection';
 import { createImageViewport } from './image-viewport';
 import {
   AssistantMessage,
@@ -37,6 +37,8 @@ import {
   UserMessageBubble,
   type OptimisticUserMessageItem,
 } from './MessageItem';
+
+const emptyArtifacts: readonly ConversationArtifact[] = [];
 
 export interface MessageListHandle {
   scrollToBottom(animated?: boolean): void;
@@ -53,7 +55,7 @@ export function MessageList({
   listRef,
   conversationId,
   messages,
-  artifacts = [],
+  artifacts = emptyArtifacts,
   optimisticSends = [],
   failedSends = [],
   assistantName,
@@ -118,6 +120,7 @@ export function MessageList({
   const nearBottomRef = useRef(true);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const links = useMemo(() => runLinks(messages), [messages]);
+  const artifactsByRun = useMemo(() => groupArtifactsByRun(artifacts), [artifacts]);
   const frames = useRef(new Map<string, { y: number; height: number }>());
   const acknowledged = useRef(new Set<string>());
   const viewport = useRef({ top: 0, height: 0 });
@@ -260,7 +263,7 @@ export function MessageList({
               />
             );
           }
-          const msgArtifacts = runId ? artifacts.filter((art) => art.runId === runId) : [];
+          const msgArtifacts = runId ? artifactsByRun.get(runId) : undefined;
           return (
             <AssistantMessage
               key={msg.id}
@@ -271,7 +274,7 @@ export function MessageList({
                 scheduleRead();
               }}
               assistantName={assistantName}
-              artifacts={msgArtifacts}
+              artifacts={msgArtifacts ?? emptyArtifacts}
               onOpenArtifact={onOpenArtifact}
               onViewSteps={viewSteps}
               onCopy={onCopyMessage ? () => onCopyMessage(msg) : undefined}
