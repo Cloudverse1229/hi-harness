@@ -32,9 +32,10 @@ export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
     const fence = /^(`{3,}|~{3,})/.exec(trimmed)?.[0];
     if (fence) {
       const language = trimmed.slice(fence.length).trim();
+      const closingFence = new RegExp(`^\\s*${fence[0]}{${fence.length},}\\s*$`);
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !(lines[i] ?? '').trim().startsWith(fence)) {
+      while (i < lines.length && !closingFence.test(lines[i] ?? '')) {
         codeLines.push(lines[i] ?? '');
         i++;
       }
