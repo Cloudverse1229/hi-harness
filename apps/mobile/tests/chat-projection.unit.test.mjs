@@ -8,6 +8,7 @@ import {
   deriveRunSteps,
   deriveStreamingText,
   formatRuntimeApproval,
+  groupArtifactsByRun,
   harnessSubtitle,
   runLinks,
   visibleReplyIds,
@@ -105,6 +106,17 @@ test('one detail link per run uses the last delivered reply or the unanswered qu
       ['stopped', 'three'],
     ],
   );
+});
+
+test('artifacts keep their order within each run and skip files without a run ID', () => {
+  const first = { id: 'a', runId: 'one' };
+  const other = { id: 'b', runId: 'two' };
+  const last = { id: 'c', runId: 'one' };
+  const groups = groupArtifactsByRun([first, other, { id: 'unlinked' }, last]);
+
+  assert.equal(groups.size, 2);
+  assert.deepEqual(groups.get('one'), [first, last]);
+  assert.deepEqual(groups.get('two'), [other]);
 });
 
 test('only replies at least half in view count, including a reply taller than the screen', () => {
