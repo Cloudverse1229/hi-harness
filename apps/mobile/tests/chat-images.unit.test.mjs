@@ -125,6 +125,13 @@ test('chat renders scoped images in order, loads visible ones and previews cache
   );
   assert.deepEqual(output, ['Agent', 'pending']);
   output.length = 0;
+
+  // A fence with an info string is literal code, so its image example must stay text.
+  const example = ['```md', `![example](${path})`].join('\n');
+  await render(['```text', example, '````', 'After'].join('\n'));
+  assert.deepEqual(output, ['Agent', 'text', example, 'After']);
+  output.length = 0;
+
   await render(
     `Before\n![diagram](${path})\nAfter\n\n![web](https://example.org/image.png)\n\n\`\`\`\n![code](${path})\n\`\`\``,
     [{ attachmentId: 'document', kind: 'file', name: 'notes.pdf' }],
