@@ -21,9 +21,10 @@ test('chat renders scoped images in order, loads visible ones and previews cache
 
   // Mount the chat, Markdown, viewport and SDK code with native host views represented in JS.
   const output = [];
-  let image, press, dismiss;
+  let image, press, dismiss, copyCode;
   globalThis.chatHost = {
     session: { transport, epoch: 1 },
+    copied: [],
     View({ children, ref }) {
       useImperativeHandle(
         ref,
@@ -45,8 +46,9 @@ test('chat renders scoped images in order, loads visible ones and previews cache
       );
       return null;
     },
-    Pressable({ children, onPress }) {
-      press = onPress;
+    Pressable({ children, onPress, accessibilityLabel }) {
+      if (accessibilityLabel === 'chat.sheet.copyText') copyCode = onPress;
+      else press = onPress;
       return children;
     },
     Image(props) {
@@ -62,7 +64,8 @@ test('chat renders scoped images in order, loads visible ones and previews cache
     'react-native': `export const {View,Text,Pressable,Image,Modal}=globalThis.chatHost,
       ScrollView=View,StyleSheet={create:v=>v},ActivityIndicator=()=>null,Linking={}`,
     'react-native-safe-area-context': 'export const SafeAreaProvider=({children})=>children',
-    'expo-clipboard': 'export {}',
+    'expo-clipboard':
+      'export async function setStringAsync(text) { globalThis.chatHost.copied.push(text) }',
     'expo-file-system': 'export const File = class {}, Paths = {}',
     'expo-sharing': 'export {}',
     '../../session/connection-manager': 'export const useConnection=()=>globalThis.chatHost',
@@ -102,35 +105,47 @@ test('chat renders scoped images in order, loads visible ones and previews cache
   const { AssistantMessage, StreamingAssistantBlock } = await import(
     '../dist/features/chat/MessageItem.js'
   );
-  const render = (text, attachments = []) =>
-    act(async () =>
-      root.render(
-        createElement(AssistantMessage, {
-          assistantName: 'Agent',
-          imageScope,
-          message: { id: 'reply', role: 'assistant', text, attachments },
-        }),
-      ),
+  const renderBlock = (component, props) => {
+    output.length = 0;
+    copyCode = undefined;
+    return act(async () =>
+      root.render(createElement(component, { assistantName: 'Agent', ...props })),
     );
+  };
+  const render = (text, attachments = []) =>
+    renderBlock(AssistantMessage, {
+      imageScope,
+      message: { id: 'reply', role: 'assistant', text, attachments },
+    });
+  const stream = (streamingText) =>
+    renderBlock(StreamingAssistantBlock, { status: 'running', streamingText });
   const scroll = (top) => act(async () => viewport.scroll({ top, height: 400 }));
 
-  await act(async () =>
-    root.render(
-      createElement(StreamingAssistantBlock, {
-        assistantName: 'Agent',
-        status: 'running',
-        streamingText: '![pending](/Users/me/private',
-      }),
-    ),
-  );
+  await stream('![pending](/Users/me/private');
   assert.deepEqual(output, ['Agent', 'pending']);
-  output.length = 0;
 
-  // A fence with an info string is literal code, so its image example must stay text.
-  const example = ['```md', `![example](${path})`].join('\n');
-  await render(['```text', example, '````', 'After'].join('\n'));
-  assert.deepEqual(output, ['Agent', 'text', example, 'After']);
-  output.length = 0;
+  await t.test('shorter and mismatched fences stay inside a tilde block with CRLF', async () => {
+    await render(['~~~~text', '~~~', '````', '~~~~md', '~~~~', 'After'].join('\r\n'));
+    assert.deepEqual(output, ['Agent', 'text', '~~~\n````\n~~~~md', 'After']);
+  });
+
+  await t.test('streaming and copying preserve literal Markdown image examples', async (t) => {
+    const example = ['```md', `![example](${path})`].join('\n');
+    const partial = ['```text', example].join('\n');
+    const complete = [partial, '````', 'After'].join('\n');
+
+    await stream(partial);
+    assert.deepEqual(output, ['Agent', 'text', example]);
+    await stream(complete);
+    assert.deepEqual(output, ['Agent', 'text', example, 'After']);
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    await act(async () => copyCode());
+    assert.deepEqual(globalThis.chatHost.copied, [example]);
+
+    await render(complete);
+    assert.deepEqual(output, ['Agent', 'text', example, 'After']);
+  });
 
   await render(
     `Before\n![diagram](${path})\nAfter\n\n![web](https://example.org/image.png)\n\n\`\`\`\n![code](${path})\n\`\`\``,
