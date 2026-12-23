@@ -257,6 +257,13 @@ export const promptManifest = [
   },
   {
     id: 'schedule.goal-checkin.en',
+    version: '1.2.0',
+    status: 'draft',
+    templatePath: 'templates/schedule/goal-checkin.en.v1.2.md',
+    variables: ['goalId', 'conversationId', 'workspace', 'timezone'],
+  },
+  {
+    id: 'schedule.goal-checkin.en',
     version: '1.1.0',
     status: 'draft',
     templatePath: 'templates/schedule/goal-checkin.en.v1.1.md',
@@ -267,6 +274,13 @@ export const promptManifest = [
     version: '1.0.0',
     status: 'draft',
     templatePath: 'templates/schedule/goal-checkin.en.v1.md',
+    variables: ['goalId', 'conversationId', 'workspace', 'timezone'],
+  },
+  {
+    id: 'schedule.goal-checkin',
+    version: '1.2.0',
+    status: 'draft',
+    templatePath: 'templates/schedule/goal-checkin.v1.2.md',
     variables: ['goalId', 'conversationId', 'workspace', 'timezone'],
   },
   {
@@ -1126,24 +1140,24 @@ export const promptManifest = [
   },
   {
     id: 'conversation.system',
-    version: '1.28.0',
+    version: '1.29.0',
     status: 'draft',
-    templatePath: 'templates/conversation/system.v1.28.0.md',
+    templatePath: 'templates/conversation/system.v1.29.0.md',
     variables: [],
   },
   {
     id: 'conversation.main-rules',
-    version: '1.23.0',
+    version: '1.24.0',
     status: 'draft',
-    templatePath: 'templates/conversation/main-rules.v1.23.md',
+    templatePath: 'templates/conversation/main-rules.v1.24.md',
     variables: [],
   },
 
   {
     id: 'conversation.goal-rules',
-    version: '1.22.0',
+    version: '1.23.0',
     status: 'draft',
-    templatePath: 'templates/conversation/goal-rules.v1.22.md',
+    templatePath: 'templates/conversation/goal-rules.v1.23.md',
     variables: [],
   },
   {

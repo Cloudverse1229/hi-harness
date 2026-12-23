@@ -4,7 +4,7 @@ import { createGoalTaskService, type GoalTaskService } from '@hi-harness/goals';
 import { createDesktopGoals } from './goals/desktop-goals.js';
 import { selectedHarnesses } from '@hi-harness/harness-adapter';
 import { createHarnessRuntime, runHarnessInference } from '@hi-harness/execution';
-import { renderDeviceEnvironment } from './device-environment.js';
+import { readAppDisplayLanguage, renderDeviceEnvironment } from './device-environment.js';
 import { observePreparation } from '@hi-harness/observability';
 import { createSubagentResults } from './conversations/subagent-results.js';
 import { createChatInlineImages } from './conversations/chat-inline-images.js';
@@ -52,6 +52,7 @@ import { createSidechatDispatchToolService } from './conversations/sidechat-disp
 import { modelSettingsRoutes } from './conversations/inference-model-catalog.js';
 import { bindGoalTools } from './goals/goal-tool-binding.js';
 import { withGoalContext } from './goals/goal-context.js';
+import { createHumanTaskNoticeSync } from './goals/human-task-notice.js';
 import { withGoalWorkspace } from './goals/goal-workspace.js';
 import { compileConversationContext, readCommunicationLanguage } from '@hi-harness/context';
 import { resolveConfigPath, resolveCommand } from '../config-paths.js';
@@ -595,6 +596,19 @@ export async function assembleRuntime(
     }
     return integration?.onGoalCreated?.(request, goalId);
   };
+  const humanTaskNotices = createHumanTaskNoticeSync({
+    storage,
+    operations: goalTasks,
+    conversations: () => bundle.conversations,
+    locale: () =>
+      integration?.deviceEnvironmentFile
+        ? readAppDisplayLanguage(integration.deviceEnvironmentFile)
+        : 'en',
+    onError: (error) =>
+      log.warn('human_task_notice.reconcile_failed', {
+        errorType: error instanceof Error ? error.name : 'Unknown',
+      }),
+  });
   const boundTools = bindGoalTools(
     withGoalWorkspace(
       createGoalToolService(
@@ -604,6 +618,7 @@ export async function assembleRuntime(
           onGoalCreated,
           ...(integration?.onGoalChanged ? { onGoalChanged: integration.onGoalChanged } : {}),
           ...(integration?.onTaskChanged ? { onTaskChanged: integration.onTaskChanged } : {}),
+          createTask: humanTaskNotices.createTask,
           ...(integration?.memoryEvidence
             ? { issuedEvidence: integration.memoryEvidence.has }
             : {}),
@@ -823,9 +838,9 @@ export async function assembleRuntime(
         .render({ id, version, variables: {}, requestOutputAvailable })
         .then((value) => value.text);
     const [system, main, goal, goals, artifacts] = await Promise.all([
-      render('conversation.system', '1.28.0'),
-      render('conversation.main-rules', '1.23.0'),
-      render('conversation.goal-rules', '1.22.0'),
+      render('conversation.system', '1.29.0'),
+      render('conversation.main-rules', '1.24.0'),
+      render('conversation.goal-rules', '1.23.0'),
       integration?.registry?.policy('hh-goals')?.enabled === false
         ? ''
         : render('runtime.goals', '1.22.4'),
@@ -1302,6 +1317,7 @@ export async function assembleRuntime(
         await migrateProfile?.(context, bundle.conversations, runtimes.list(context));
         await upgradeConversationModels(context);
         await bundle.conversations.resume(context);
+        await humanTaskNotices.resume(context);
         await outputs.resume(context);
         await voiceCalls.resume(context);
         const recoveringSubagents = subagentResults.resume(context);
@@ -1317,6 +1333,7 @@ export async function assembleRuntime(
     tryPauseForRestart: () =>
       bundle.tryPauseForRestart(
         () =>
+          humanTaskNotices.isIdle() &&
           outputs.isIdle() &&
           voiceCalls.isIdle() &&
           subagentResults.isIdle() &&
@@ -1326,6 +1343,7 @@ export async function assembleRuntime(
     followups,
     updates,
     async close() {
+      await humanTaskNotices.drain();
       await voiceCalls.close();
       await outputs.close();
       await conversationIntegration?.close();

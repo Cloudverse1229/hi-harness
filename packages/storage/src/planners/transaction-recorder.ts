@@ -234,7 +234,8 @@ function matchesConversationRowPredicate(
         const allowed =
           obj['role'] !== 'system' ||
           sourceRef.startsWith('goal:') ||
-          sourceRef.startsWith('speak:');
+          sourceRef.startsWith('speak:') ||
+          sourceRef.startsWith('task-created:');
         if (!allowed) return false;
       }
       if (query.cardResponses) {
