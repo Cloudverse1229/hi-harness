@@ -10,7 +10,7 @@ import {
   type AcpSessionResult,
   type AcpStartOptions,
 } from '@hi-harness/harness-adapter/driver-acp';
-import type { Snapshot } from '@hi-harness/harness-adapter/driver';
+import type { RunFailureReason, Snapshot, TokenUsage } from '@hi-harness/harness-adapter/driver';
 import type { AntigravityOptions } from '@hi-harness/harness-driver-antigravity/contract';
 import { AntigravityKeySettings } from './antigravity-settings.js';
 export type { AntigravityOptions } from '@hi-harness/harness-driver-antigravity/contract';
@@ -52,6 +52,16 @@ export class AntigravityDriver extends AcpSessionDriver {
     return args;
   }
 
+  protected override mapFailureReason(error: unknown): RunFailureReason {
+    const reason = super.mapFailureReason(error);
+    if (reason !== 'runtime_failed') return reason;
+    const message = error instanceof Error ? error.message : String(error);
+    if (/advertises an invalid parameter schema|jsonschema validation failed/i.test(message)) {
+      return 'model_tool_schema_invalid';
+    }
+    return reason;
+  }
+
   protected override async launchClient(options: AcpStartOptions) {
     if (!this.useGeminiApiKey && !this.requireAuthenticatedCatalog)
       return super.launchClient(options);
@@ -72,6 +82,19 @@ export class AntigravityDriver extends AcpSessionDriver {
     capabilities: AcpInitializeResult['agentCapabilities'] | undefined,
   ): boolean {
     return supportsAntigravitySteer(version, capabilities);
+  }
+
+  protected override mapUsage(raw: unknown): TokenUsage | undefined {
+    const usage = super.mapUsage(raw);
+    if (!usage) return undefined;
+    // Antigravity ACP reports uncached inputTokens separately from cachedReadTokens.
+    const cachedInputTokens = usage.cachedInputTokens ?? 0;
+    const inputTokens = usage.inputTokens + cachedInputTokens;
+    return {
+      ...usage,
+      inputTokens,
+      totalTokens: Math.max(usage.totalTokens, inputTokens + usage.outputTokens),
+    };
   }
 
   protected override mapPermissionMode(

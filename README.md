@@ -164,7 +164,10 @@ Windows:
 | [SDK and protocols](docs/reference/sdk.md)            | Client interfaces and integration contracts            |
 | [Build and deployment](docs/developers/source-dev.md) | Desktop client and Runtime Service builds              |
 
-## Community & Contributing
+## Development & Contributing
+
+- [Release plans](https://github.com/hi-harness/hi-harness/milestones) — See what’s planned for upcoming releases.
+- [Contribution guide](CONTRIBUTING.md) — Learn how to contribute to hi harness.
 
 We’re building hi harness in the open and would love to hear how you use a proactive assistant.
 
@@ -173,7 +176,7 @@ New Harness integrations, app connections, and plugins are welcome, as are bug f
 - [Report a bug](https://github.com/hi-harness/hi-harness/issues/new?template=bug_report.yml) with your environment and steps to reproduce it.
 - [Request a feature or suggest an improvement](https://github.com/hi-harness/hi-harness/issues/new?template=feature_request.yml).
 - [Ask a question in Discussions](https://github.com/hi-harness/hi-harness/discussions/categories/q-a) or [discuss an idea](https://github.com/hi-harness/hi-harness/discussions/categories/ideas).
-- [Read the contribution guide](CONTRIBUTING.md) before opening a pull request. See the [code of conduct](CODE_OF_CONDUCT.md) and [private security reporting instructions](SECURITY.md).
+- See the [code of conduct](CODE_OF_CONDUCT.md) and [private security reporting instructions](SECURITY.md).
 
 You can also reach us here.
 
@@ -183,6 +186,19 @@ You can also reach us here.
   <a href="https://www.reddit.com/user/hi_harness/"><img src="docs/assets/readme/links/reddit.png" alt="hi harness on Reddit" width="94" height="28"></a>&nbsp;
   <a href="mailto:hi.harness.official@gmail.com"><img src="docs/assets/readme/links/email.png" alt="Email hi harness" width="85" height="28"></a>
 </p>
+
+### Changing desktop chat requests
+
+The [Client SDK](packages/client-sdk/src/chat.ts) serializes chat requests. Before they reach the [Gateway](packages/gateway/src/runtime-routes.ts), macOS checks them in [Swift](apps/desktop/native/DesktopWindow.swift), while the Windows account pipe and browser development server use the [account proxy](apps/desktop/dev/accounts.mjs). When the SDK added pagination for unread side chats, both checks still allowed ordinary reads but rejected the new GET requests. A conversation could appear in the list yet fail to open.
+
+When changing a request, check both transports against the SDK and Gateway. Allow only the required method, path and query, and preserve identity and origin checks. For unread history, the first GET uses `limit=200` and `paged=1`. Older pages add exactly one of `beforeSeq`, `beforeMessageId` or `nativeCursor` in SDK order.
+
+Extend the [shared SDK cases](tests/desktop/paged-chat.platform.test.mjs) with ordinary reads, first and subsequent pages, malformed or repeated parameters, mixed cursors and authorization failures. Run from the repository root after installing dependencies. The Swift checks require macOS.
+
+```sh
+pnpm check
+node --test --test-concurrency=2 tests/desktop/paged-chat.platform.test.mjs tests/desktop/native-attachments.platform.test.mjs apps/desktop/tests/direct-access-proxy.unit.test.mjs apps/desktop/tests/session-verify-query.unit.test.mjs
+```
 
 ## Acknowledgements
 

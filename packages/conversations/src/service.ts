@@ -1,5 +1,6 @@
 import { withModelUsageSource } from '@hi-harness/model-usage';
 import { extractAttachmentLinks } from '@hi-harness/contracts/chat-attachment';
+import { forkTranscript, requireSidechatOwner } from './sidechat-fork.js';
 import { indexTranscriptMessage } from './session-transcript.js';
 import { rowOutputMessages } from './output-context.js';
 import { conversationMessageKey } from '@hi-harness/storage';
@@ -14,6 +15,7 @@ import { recordWait, tracedSpan, traceServiceObject, traceScope } from './spans.
 import { createHash, randomUUID } from 'node:crypto';
 import { createPromptService } from '@hi-harness/prompts';
 import {
+  goalTitleLimit,
   ApplicationError,
   backgroundPauseChanged,
   backgroundPauseFor,
@@ -44,7 +46,13 @@ import type {
   MessageReceipt,
   SendMessageInput,
 } from '@hi-harness/contracts';
-import type { ConversationService, DeliverMessageInput, DeliveryReceipt } from './api.js';
+import type {
+  ConditionalExternalMessageOptions,
+  ConversationService,
+  DeliverMessageInput,
+  DeliveryReceipt,
+  ExternalMessageInput,
+} from './api.js';
 import type {
   ConversationDependencies,
   ConversationRunUpdate,
@@ -66,6 +74,14 @@ import {
   writeGoalModelSelection,
   writeRuntimeSelection,
 } from './runtime-selection.js';
+import {
+  receiveSidechatResult,
+  reportSidechatResults,
+  sidechatHandoffCollection,
+  sidechatHandoffView,
+  sidechatResultRef,
+  dispatchedSidechatResult,
+} from './sidechat-handoffs.js';
 import { deleteWorkRequest, getWorkRequest, putWorkRequest } from './work-requests.js';
 
 import {
@@ -107,11 +123,34 @@ async function requireConversation(state: ConversationRows, id: string) {
   if (!item) throw new ApplicationError('not_found', 'Conversation not found');
   return item;
 }
+async function readAuthorizedArtifact(
+  state: ConversationRows,
+  context: RequestContext,
+  conversationId: string,
+  artifactId: string,
+  progress: boolean,
+) {
+  const view = await requireConversation(state, conversationId);
+  const row = await readArtifactRecord(state.tx, artifactId, progress);
+  if (
+    !row ||
+    row.value.conversationId !== conversationId ||
+    row.value.principalId !== context.principalId
+  )
+    return null;
+  if (view.purpose === 'history') {
+    const { runId } = row.value;
+    if (!runId) return null;
+    await requireSidechatOwner(state.tx, context, { runId });
+  }
+  return row.value;
+}
 function dispatchWork(work: Work | undefined) {
   if (!work) return null;
   return {
     phase: work.phase,
     forceFullHistory: work.forceFullHistory,
+    dispatchPermission: work.dispatchPermission,
     enqueuedAt: work.enqueuedAt,
     view: {
       turnId: work.view.turnId,
@@ -123,6 +162,58 @@ function dispatchWork(work: Work | undefined) {
     ...(work.trigger ? { trigger: work.trigger } : {}),
     ...(work.background ? { background: work.background } : {}),
   };
+}
+async function forkTitle(state: ConversationRows, source: ConversationView) {
+  // Allocate the suffix in the same transaction that publishes the chat.
+  const used = new Set((await state.views({ recentSidechats: {} })).map((view) => view.title));
+  const title = source.title.trim() || '新旁聊';
+  const automatic =
+    source.historySession?.localTranscript &&
+    !(await state.get('sidechat-title-policy', source.conversationId));
+  const base = automatic ? title.replace(/(?: \(\d+\)|（\d+）)$/u, '') : title;
+  const wide = /\p{Script=Han}/u.test(base);
+  for (let n = 2; ; n++) {
+    const suffix = wide ? '（' + n + '）' : ' (' + n + ')';
+    const prefix = base
+      .slice(0, 120 - suffix.length)
+      .replace(/[\uD800-\uDBFF]$/, '')
+      .trimEnd();
+    const candidate = prefix + suffix;
+    if (candidate !== title && !used.has(candidate)) return candidate;
+  }
+}
+
+async function copyForkTranscript(
+  state: ConversationRows,
+  context: RequestContext,
+  conversationId: string,
+  end: MessageView,
+) {
+  // Copy display data only. Never clone work, approvals, deliveries or tool calls.
+  const rows = await forkTranscript(state.tx, context, end);
+  const ids = new Map<string, string>();
+  let seq = 0;
+  for (const { message: row, runId: forkSourceRunId } of rows) {
+    const messageId = randomUUID();
+    ids.set(row.messageId, messageId);
+    const copy: MessageView = {
+      conversationId,
+      messageId,
+      seq: ++seq,
+      role: row.role,
+      text: row.displayText ?? row.text,
+      ...(row.role === 'system' && { displayText: '' }),
+      ...(row.messageId === end.messageId && { forkedFromConversationId: end.conversationId }),
+      createdAt: row.createdAt,
+      ...(forkSourceRunId && { forkSourceRunId }),
+      ...(row.quote && {
+        quote: { ...row.quote, messageId: ids.get(row.quote.messageId) ?? row.quote.messageId },
+      }),
+      ...(row.references && { references: row.references }),
+      ...(row.eventReference && { eventReference: row.eventReference }),
+    };
+    await state.insert('conversation-messages', conversationMessageKey(conversationId, seq), copy);
+  }
 }
 function dispatchCandidates(unfinished: Work[]) {
   const head = unfinished.find((item) => item.phase !== 'queued') ?? unfinished[0];
@@ -168,7 +259,8 @@ export class ConversationPreparationError extends Error {
   }
 }
 const terminal = (state: TurnView['state']) => ['succeeded', 'failed', 'cancelled'].includes(state);
-const preparationTimeout = 'Conversation preparation timed out';
+export const retryingPreparation = 'sidechat_preparation_retry';
+export const preparationTimeout = 'Conversation preparation timed out';
 export const unconfirmedExecution = 'Execution ended without a confirmed result';
 export const backgroundExpired = 'background_start_expired';
 export const backgroundBudgetExhausted = 'background_budget_exhausted';
@@ -237,6 +329,10 @@ function deliveryFingerprint(
     ...(input.displayText === undefined ? [] : [input.displayText]),
     ...(input.references === undefined ? [] : [input.references]),
     ...(input.eventReference === undefined ? [] : [input.eventReference]),
+    ...(input.sidechatDispatch ? ['sidechat-dispatch'] : []),
+    ...(input.sidechatResult
+      ? ['sidechat-result', input.sidechatResult.conversationId, input.sidechatResult.turnId]
+      : []),
   ]);
 }
 
@@ -271,16 +367,35 @@ export function createConversationService(deps: ConversationDependencies): Conve
 export function createManagedConversationService(
   deps: ConversationDependencies,
   runtime?: {
+    sidechatRuntimeIds(context: RequestContext, view: ConversationView): string[] | undefined;
     permissionModes(
       context: RequestContext,
       profileId: string,
     ): readonly import('@hi-harness/contracts').RuntimePermission[];
   },
 ): ConversationService {
+  async function checkSidechatOwner(
+    state: ConversationRows,
+    context: RequestContext,
+    view: ConversationView,
+  ) {
+    const { conversationId } = view;
+    if (view.historySession?.localTranscript) {
+      await requireSidechatOwner(state.tx, context, { conversationId });
+      return;
+    }
+    // An external system message can precede the first human turn without creating work.
+    const owner =
+      (await state.work({ conversationId, limit: 1 }))[0]?.origin ??
+      (await state.deliveries({ conversationId, limit: 1 }))[0]?.origin;
+    if (owner && !sameAuthority(owner, context))
+      throw new ApplicationError('forbidden', 'Conversation input owner mismatch');
+  }
   const contexts = new Map<string, RequestContext>();
   const lanes = new Map<string, Promise<void>>();
   // Per-turn signal that stops awaiting known-unsubmitted preparation (authorize/compile).
   const preparationCancels = new Map<string, () => void>();
+  const retryCancels = new Set<() => void>();
   const cancelledPreparation = new Error('Preparation cancelled');
   // Rebuilt from committed state on resume; only unfinished lanes need polling.
   const pending = new Map<
@@ -377,18 +492,22 @@ export function createManagedConversationService(
         !(await state.messages({ conversationId: input.conversationId, human: true, limit: 1 }))
           .length
       ) {
-        const title = (input.displayText ?? input.text).replace(/\s+/g, ' ').trim();
+        const opening = extractAttachmentLinks(input.displayText ?? input.text);
+        const title = (opening.text || opening.attachments[0]?.name || '')
+          .replace(/\s+/g, ' ')
+          .trim();
         if (title) {
           view.title = Array.from(title).slice(0, 40).join('');
-          const selection = deps.generateSidechatTitle
-            ? await readSelectedRuntime(state.tx, view)
-            : undefined;
+          const selection =
+            opening.text && deps.generateSidechatTitle
+              ? await readSelectedRuntime(state.tx, view)
+              : undefined;
           if (selection?.runtimeProfileId) {
             state.sidechatTitle = {
               conversationId: view.conversationId,
               profileId: selection.runtimeProfileId,
               model: selection.runtimeModel,
-              user: input.displayText ?? input.text,
+              user: opening.text,
             };
             await state.put('sidechat-title-policy', input.conversationId, 'suggest');
           }
@@ -407,6 +526,83 @@ export function createManagedConversationService(
     await change(state, { type: 'message.created', message: structuredClone(message) });
     return message;
   }
+  async function appendExternalMessageInState(
+    state: ConversationRows,
+    { evidenceRefs, ...input }: ExternalMessageInput,
+  ): Promise<MessageView & { speakBudget?: { last2h: number; sinceHuman: number } }> {
+    identifier(input.messageKey);
+    textInput(input.text, 32_000);
+    textInput(input.sourceRef, 1000);
+    await requireConversation(state, input.conversationId);
+    const externalKey = digest([input.conversationId, input.messageKey]);
+    const prefix = `speak:${input.conversationId}:`;
+    if (
+      (await state.get('conversation-deliveries', externalKey)) ||
+      (await state.get('conversation-steering', externalKey)) ||
+      (
+        await state.work({
+          conversationId: input.conversationId,
+          clientMessageId: input.messageKey,
+          limit: 1,
+        })
+      )[0]
+    )
+      throw new ApplicationError('conflict', 'Message key already used for delivery');
+    const previous = await state.get('conversation-external', externalKey);
+    let message: MessageView;
+    if (previous) {
+      if (previous.digest !== digest(input))
+        throw new ApplicationError('conflict', 'External message key reused');
+      message = (await state.message(input.conversationId, previous.messageId))!;
+    } else {
+      message = await append(state, {
+        conversationId: input.conversationId,
+        role: 'system',
+        text: input.text,
+        sourceRef: input.sourceRef,
+        ...(input.transcriptOnly && { transcriptOnly: true }),
+      });
+      await input.beforeCommit?.(state.tx);
+      await state.insert('conversation-external', externalKey, {
+        digest: digest(input),
+        messageId: message.messageId,
+      });
+      if (!input.transcriptOnly && evidenceRefs?.length && input.sourceRef.startsWith(prefix))
+        await reportSidechatResults(state, message, evidenceRefs);
+    }
+    if (input.sourceRef.startsWith(prefix)) {
+      const deadline = performance.now() + 100;
+      const midnight = new Date(message.createdAt);
+      midnight.setHours(0, 0, 0, 0);
+      const dayStart = midnight.toISOString();
+      const recentMessages = await state.messages({ latest: true, limit: 257 });
+      const end = recentMessages.length;
+      const since = new Date(Date.parse(message.createdAt) - 2 * 60 * 60 * 1000).toISOString();
+      let last2h = 0,
+        sinceHuman = 0,
+        sawHuman = false;
+      for (let i = end - 1; i >= 0; i--) {
+        // Optional receipt metadata: omit incomplete counts, including on replay.
+        if (end - i > 256 || performance.now() >= deadline) return message;
+        const row = recentMessages[i]!;
+        if (row.createdAt < dayStart) break;
+        if (row.conversationId !== message.conversationId || row.seq > message.seq) continue;
+        const recent = row.createdAt >= since;
+        if (!recent && sawHuman) break;
+        if (row.role === 'user' && !row.origin) {
+          if (sinceHuman < 5) return message;
+          sawHuman = true;
+        }
+        if (row.sourceRef?.startsWith(prefix)) {
+          if (recent) last2h++;
+          if (!sawHuman) sinceHuman++;
+        }
+      }
+      if (sinceHuman < 5 || performance.now() >= deadline) return message;
+      return { ...message, speakBudget: { last2h, sinceHuman } };
+    }
+    return message;
+  }
   const sameAuthority = (a: RequestContext, b: RequestContext) =>
     a.principalId === b.principalId &&
     dataScopeKey(a.scope) === dataScopeKey(b.scope) &&
@@ -422,6 +618,7 @@ export function createManagedConversationService(
     message: MessageView,
     background?: BackgroundRunPolicy,
     pause?: BackgroundPause,
+    dispatchPermission?: import('@hi-harness/contracts').RuntimePermission | null,
   ) {
     const view: TurnView = {
       turnId: randomUUID(),
@@ -435,6 +632,7 @@ export function createManagedConversationService(
       view,
       origin: structuredClone(context),
       enqueuedAt: Date.now(),
+      ...(dispatchPermission !== undefined ? { dispatchPermission } : {}),
       clientMessageId: input.clientMessageId,
       ...(input.trigger ? { trigger: structuredClone(input.trigger) } : {}),
       ...(background ? { background: structuredClone(background) } : {}),
@@ -928,6 +1126,9 @@ export function createManagedConversationService(
             },
           },
           message,
+          undefined,
+          undefined,
+          work.dispatchPermission,
         );
       }
       if (restartInterrupted || result.state === 'unknown_outcome') return;
@@ -1180,6 +1381,8 @@ export function createManagedConversationService(
       });
       return;
     }
+    const retry = work.phase === 'queued' && work.view.reason === retryingPreparation;
+    if (retry && (dispatchPaused || stopping)) return;
     let runtimeProfileId: string | undefined;
     let scene = 'conversation.prepare';
     let requestPersisted = Boolean(work.view.runId);
@@ -1192,24 +1395,26 @@ export function createManagedConversationService(
     const timeoutMs = deps.preparationTimeoutMs ?? 30_000;
     let preparationStage = '授权校验';
     let stageStartedAt = preparationStartedAt;
-    const timing = createPreparationTiming({ monitorLoop: true });
+    const timing = createPreparationTiming({ monitorLoop: !retry });
     const measurePreparation = <T>(name: string, action: () => Promise<T>) =>
       timing.run(() => observePreparation(name, action));
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    let deadlineError: Error | undefined;
     const preparationTimedOut = new Promise<never>((_, reject) => {
+      // A slow retry keeps its queue position. Do not spawn more overlapping compilers.
+      if (retry) return;
       timeout = setTimeout(() => {
         const timedOutAt = performance.now();
         // 在超时发生时冻结诊断；迟到的准备结果不能改变告警中的现场。
-        reject(
-          new Error(preparationTimeout, {
-            cause: new Error(
-              `会话准备超过总时间预算；超时步骤：${preparationStage}；尚未进入本次执行提交或结果核对\n` +
-                `timeoutMs=${timeoutMs}; elapsedMs=${Math.round(timedOutAt - preparationStartedAt)}; stageElapsedMs=${Math.round(timedOutAt - stageStartedAt)}\n准备动作：${timing.describe(timedOutAt)}\n` +
-                `conversationId=${conversationId}; turnId=${work.view.turnId}; messageId=${work.view.messageId}; runId=${work.view.runId ?? '尚未关联'}\n` +
-                `runtimeProfileId=${runtimeProfileId ?? '尚未解析'}; requestId=${work.origin.requestId}; traceId=${work.origin.traceId}`,
-            ),
-          }),
-        );
+        deadlineError = new Error(preparationTimeout, {
+          cause: new Error(
+            `会话准备超过总时间预算；超时步骤：${preparationStage}；尚未进入本次执行提交或结果核对\n` +
+              `timeoutMs=${timeoutMs}; elapsedMs=${Math.round(timedOutAt - preparationStartedAt)}; stageElapsedMs=${Math.round(timedOutAt - stageStartedAt)}\n准备动作：${timing.describe(timedOutAt)}\n` +
+              `conversationId=${conversationId}; turnId=${work.view.turnId}; messageId=${work.view.messageId}; runId=${work.view.runId ?? '尚未关联'}\n` +
+              `runtimeProfileId=${runtimeProfileId ?? '尚未解析'}; requestId=${work.origin.requestId}; traceId=${work.origin.traceId}`,
+          ),
+        });
+        reject(deadlineError);
       }, timeoutMs);
     });
     preparationTimedOut.catch(() => {});
@@ -1217,6 +1422,7 @@ export function createManagedConversationService(
     const prepare = <T>(step: Promise<T>) =>
       Promise.race([step, preparationCancelled, preparationTimedOut]);
     preparationCancels.set(work.view.turnId, cancelPreparation);
+    if (retry) retryCancels.add(cancelPreparation);
     try {
       await prepare(
         tracedSpan('conversation.prepare.authorize', traceScope(work.origin), () =>
@@ -1316,6 +1522,28 @@ export function createManagedConversationService(
                   state,
                   await requireConversation(state, conversationId),
                 );
+                if (work.dispatchPermission !== undefined) {
+                  const permission = work.dispatchPermission;
+                  if (
+                    conversation.purpose !== 'history' ||
+                    !conversation.runtimeProfileId ||
+                    (permission &&
+                      !runtime
+                        ?.permissionModes(work.origin, conversation.runtimeProfileId)
+                        .includes(permission))
+                  )
+                    throw new ApplicationError(
+                      'unavailable',
+                      'Dispatched permission is no longer supported',
+                    );
+                  // Never restore broader access after a change or let a later grant expand this turn.
+                  if (permission === 'ask') conversation.runtimePermission = 'ask';
+                  else if ((conversation.runtimePermission ?? null) !== permission)
+                    throw new ApplicationError(
+                      'conflict',
+                      'Worker permission changed before dispatch',
+                    );
+                }
                 const continuationOnly =
                   !work.forceFullHistory &&
                   !work.background &&
@@ -1588,7 +1816,7 @@ export function createManagedConversationService(
         await accept(context, work.view.turnId, result);
       }
     } catch (error) {
-      // cancelTurn signals only after durably settling the turn as cancelled.
+      // Cancellation settles the turn. Shutdown and pause leave an interrupted retry queued.
       if (error === cancelledPreparation) return;
       const preparationReason =
         error instanceof ConversationPreparationError && error.cause instanceof Error
@@ -1597,6 +1825,22 @@ export function createManagedConversationService(
       await transaction(context, async (state) => {
         const current = (await state.get('conversation-work', work.view.turnId))!;
         if (current.phase === 'settled') return;
+        if (
+          deadlineError &&
+          error === deadlineError &&
+          current.phase === 'queued' &&
+          !current.requestRef &&
+          !current.view.runId &&
+          !current.cancelRequested &&
+          !current.background &&
+          (!current.trigger || current.trigger.kind === 'human') &&
+          (await requireConversation(state, conversationId)).purpose === 'history' &&
+          humanMessage(await state.message(conversationId, current.view.messageId))
+        ) {
+          // Reuse the durable turn and its request key. The next dispatch rechecks authority.
+          await update(state, current, { reason: retryingPreparation });
+          return;
+        }
         if (error instanceof ContinuationUnavailable && current.requestRef && !current.view.runId) {
           await deleteWorkRequest(state.tx, current.view.turnId);
           delete current.requestRef;
@@ -1633,6 +1877,7 @@ export function createManagedConversationService(
       timing.stop();
       if (timeout) clearTimeout(timeout);
       preparationCancels.delete(work.view.turnId);
+      retryCancels.delete(cancelPreparation);
     }
   }
   function tick() {
@@ -1696,6 +1941,8 @@ export function createManagedConversationService(
           'Background target no longer matches the expected managed conversation',
         );
       if (!conversation) throw new ApplicationError('not_found', 'Conversation not found');
+      if (conversation.purpose === 'history')
+        await checkSidechatOwner(state, context, conversation);
       if (background && conversation.purpose === 'history')
         throw new ApplicationError(
           'invalid_request',
@@ -1768,6 +2015,69 @@ export function createManagedConversationService(
   }
 
   const service: ConversationService = {
+    async saveSidechatFork(context, input, creationKey, nativeSessionId) {
+      identifier(nativeSessionId);
+      if (input.title !== undefined) textInput(input.title, 120);
+      return transaction(context, async (state) => {
+        const previous = await state.get('conversation-creations', creationKey);
+        if (previous) return previous;
+        const source = await withRuntimeSelection(
+          state,
+          await requireConversation(state, input.conversationId),
+        );
+        const profileId = source.runtimeProfileId;
+        const end = await state.message(input.conversationId, input.messageId);
+        if (
+          !profileId ||
+          source.purpose !== 'history' ||
+          source.sidechatOrigin !== 'hh' ||
+          !end ||
+          end.role !== 'assistant' ||
+          !(end.originRunId || end.forkSourceRunId)
+        )
+          throw new ApplicationError('conflict', 'Side chat fork point is unavailable');
+        // Native dispatch can overlap a profile switch. Never publish its ID under another profile.
+        const runId = end.forkSourceRunId ?? end.originRunId!;
+        if ((await getRunDetail(state.tx, runId))?.value.session.profileId !== profileId)
+          throw new ApplicationError('conflict', 'Side chat Runtime changed during fork');
+        const conversationId = randomUUID();
+        const fork: ConversationView = {
+          accountId: context.scope.accountId,
+          agentId: context.scope.agentId,
+          conversationId,
+          title: input.title ?? (await forkTitle(state, source)),
+          purpose: 'history',
+          sidechatOrigin: 'hh',
+          ...(source.sidechatFolderId && { sidechatFolderId: source.sidechatFolderId }),
+          runtimeProfileId: profileId,
+          historySession: {
+            profileId,
+            nativeSessionId,
+            nativeSessionVersion: nativeSessionId,
+            localTranscript: true,
+            ...(source.historySession?.cwd && { cwd: source.historySession.cwd }),
+          },
+          createdAt: now(),
+        };
+        await state.insert('conversation-views', conversationId, fork);
+        if (input.title !== undefined)
+          await state.put('sidechat-title-policy', conversationId, 'manual');
+        await state.insert('conversation-creations', creationKey, conversationId);
+        await state.tx.delete('sidechat-fork-intents', creationKey);
+        await writeRuntimeSelection(
+          state.tx,
+          {
+            profileId,
+            ...(source.runtimeModel && { model: source.runtimeModel }),
+            ...(source.runtimePermission && { permission: source.runtimePermission }),
+          },
+          conversationId,
+        );
+        await copyForkTranscript(state, context, conversationId, end);
+        await change(state, { type: 'conversation.created', conversation: fork });
+        return conversationId;
+      });
+    },
     async bindConversation(context, input) {
       identifier(input.profileId);
       identifier(input.nativeSessionId);
@@ -1873,11 +2183,11 @@ export function createManagedConversationService(
         await state.insert('conversation-views', conversation.conversationId, conversation);
         await state.insert('conversation-creations', creationKey, conversation.conversationId);
         if (input.historyProfileId) {
-          const permission = await initialSidechatPermission(
-            state.tx,
-            input.historyProfileId,
-            main,
-          );
+          // A dispatched worker must never pick up a stale choice for an inactive profile.
+          const permission =
+            input.dispatchPermission === undefined
+              ? await initialSidechatPermission(state.tx, input.historyProfileId, main)
+              : input.dispatchPermission;
           if (permission || model)
             await writeRuntimeSelection(
               state.tx,
@@ -1896,7 +2206,6 @@ export function createManagedConversationService(
     },
     async goal(context, input) {
       identifier(input.goalId);
-      textInput(input.title, 120);
       const existing = await read(context, async (state) => {
         const found = (await state.views({ goalId: input.goalId, limit: 1 }))[0];
         return found && withRuntimeSelection(state, found);
@@ -1905,6 +2214,7 @@ export function createManagedConversationService(
       return transaction(context, async (state) => {
         const existing = (await state.views({ goalId: input.goalId, limit: 1 }))[0];
         if (existing) return withRuntimeSelection(state, existing);
+        textInput(input.title, goalTitleLimit);
         const conversation: ConversationView = {
           accountId: context.scope.accountId,
           agentId: context.scope.agentId,
@@ -1930,8 +2240,15 @@ export function createManagedConversationService(
         const history = view.purpose === 'history';
         const goal = view.purpose === 'goal';
         const profileChanged = view.runtimeProfileId !== profileId;
-        if (history && profileChanged)
-          throw new ApplicationError('conflict', 'History session Runtime cannot be changed');
+        // A delayed default-model lookup must not undo a later explicit switch.
+        if (history && profileChanged && sidechatDefault) return [];
+        if (history && profileChanged) {
+          if (!runtime?.sidechatRuntimeIds(context, view)?.includes(profileId))
+            throw new ApplicationError('forbidden', 'Runtime unavailable for this side chat');
+          if ((await state.work({ conversationId: id, unfinished: true, limit: 1 })).length)
+            throw new ApplicationError('conflict', 'Cannot switch Runtime during an active turn');
+          await checkSidechatOwner(state, context, view);
+        }
         const selected =
           model === undefined && !profileChanged
             ? (view.runtimeModel ?? (history ? sidechatDefault : undefined))
@@ -2293,36 +2610,34 @@ export function createManagedConversationService(
     },
     getArtifactSource(context, conversationId, artifactId) {
       return read(context, async (state) => {
-        await requireConversation(state, conversationId);
-        const row = await readArtifactRecord(state.tx, artifactId, true);
-        if (
-          !row ||
-          row.value.conversationId !== conversationId ||
-          row.value.principalId !== context.principalId
-        ) {
-          return null;
-        }
+        const artifact = await readAuthorizedArtifact(
+          state,
+          context,
+          conversationId,
+          artifactId,
+          true,
+        );
+        if (!artifact) return null;
         return {
-          id: row.value.id,
-          conversationId: row.value.conversationId,
-          ...(row.value.title !== undefined ? { title: row.value.title } : {}),
-          ...(row.value.path !== undefined ? { path: row.value.path } : {}),
-          ...(row.value.subtype !== undefined ? { subtype: row.value.subtype } : {}),
-          ...(row.value.fileRoot !== undefined ? { fileRoot: row.value.fileRoot } : {}),
+          id: artifact.id,
+          conversationId: artifact.conversationId,
+          ...(artifact.title !== undefined ? { title: artifact.title } : {}),
+          ...(artifact.path !== undefined ? { path: artifact.path } : {}),
+          ...(artifact.subtype !== undefined ? { subtype: artifact.subtype } : {}),
+          ...(artifact.fileRoot !== undefined ? { fileRoot: artifact.fileRoot } : {}),
         };
       });
     },
     async previewArtifact(context, conversationId, artifactId, purpose) {
       const { artifact, session } = await read(context, async (state) => {
-        await requireConversation(state, conversationId);
-        const row = await readArtifactRecord(state.tx, artifactId, purpose === 'progress');
-        if (
-          !row ||
-          row.value.conversationId !== conversationId ||
-          row.value.principalId !== context.principalId
-        )
-          throw new ApplicationError('not_found', 'Artifact not found');
-        const artifact = row.value;
+        const artifact = await readAuthorizedArtifact(
+          state,
+          context,
+          conversationId,
+          artifactId,
+          purpose === 'progress',
+        );
+        if (!artifact) throw new ApplicationError('not_found', 'Artifact not found');
         const detail =
           artifact.path && artifact.fileRoot && artifact.runId
             ? (await getRunDetail(state.tx, artifact.runId))?.value
@@ -2426,7 +2741,7 @@ export function createManagedConversationService(
         return { status: 'deferred' };
       return candidate;
     },
-    async deliver(context, input) {
+    async deliver(context, input, dispatchPermission) {
       if (input.eventReference !== undefined) {
         const parsed = MessageEventReferenceSchema.safeParse(input.eventReference);
         if (!parsed.success)
@@ -2452,6 +2767,11 @@ export function createManagedConversationService(
           'Transcript-only messages cannot wake or steer',
         );
       if (input.sourceRef !== undefined) textInput(input.sourceRef, 1000);
+      if (
+        input.sidechatResult &&
+        input.clientMessageId !== sidechatResultRef(input.sidechatResult.turnId)
+      )
+        throw new ApplicationError('invalid_request', 'Invalid sidechat result message ID');
       await deps.authorizeDispatch(context);
       const requestKey = digest([input.conversationId, input.clientMessageId]);
       const fingerprint = deliveryFingerprint(context, input);
@@ -2460,7 +2780,17 @@ export function createManagedConversationService(
         : undefined;
       const backgroundAllowed = pause === undefined;
       const admitted = await transaction(context, async (state) => {
-        await requireConversation(state, input.conversationId);
+        const target = await requireConversation(state, input.conversationId);
+        if (
+          input.sidechatDispatch &&
+          (target.purpose !== 'history' || input.wake !== 'now' || input.steer !== false)
+        )
+          throw new ApplicationError(
+            'invalid_request',
+            'Sidechat dispatch requires a dedicated worker turn',
+          );
+        if (input.sidechatResult && (target.purpose ?? 'main') !== 'main')
+          throw new ApplicationError('invalid_request', 'Sidechat results must go to Main Chat');
         if (input.cardResponse) {
           const response = input.cardResponse;
           const detail = (await getRunDetail(state.tx, response.runId))?.value;
@@ -2551,6 +2881,8 @@ export function createManagedConversationService(
           work?.origin ??
           (await state.work({ conversationId: input.conversationId, limit: 1 }))[0]?.origin ??
           (await state.deliveries({ conversationId: input.conversationId, limit: 1 }))[0]?.origin;
+        if (!owner && target.historySession?.localTranscript)
+          await requireSidechatOwner(state.tx, context, { conversationId: input.conversationId });
         if (owner && !sameAuthority(owner, context))
           throw new ApplicationError('forbidden', 'Conversation input owner mismatch');
         if (input.eventAdmission) {
@@ -2602,6 +2934,7 @@ export function createManagedConversationService(
           ...(origin || input.sourceRef ? {} : { clientMessageId: input.clientMessageId }),
           ...(runId ? { steering: { runId, receipt: { status: 'unknown' as const } } } : {}),
         });
+        if (input.sidechatResult) await receiveSidechatResult(state, input.sidechatResult, message);
         const status = runId ? 'steering' : input.wake === 'now' ? 'queued' : 'held';
         await state.insert('conversation-deliveries', requestKey, {
           fingerprint,
@@ -2620,8 +2953,12 @@ export function createManagedConversationService(
         });
         const turn =
           status === 'queued'
-            ? await enqueue(state, context, input, message, undefined, pause)
+            ? await enqueue(state, context, input, message, undefined, pause, dispatchPermission)
             : undefined;
+        if (input.sidechatDispatch && turn)
+          await state.insert(sidechatHandoffCollection, input.conversationId, {
+            turnId: turn.turnId,
+          });
         if (runId) await admitSteer(state, requestKey, context.principalId, message, runId);
         return {
           duplicate: false,
@@ -3366,76 +3703,22 @@ export function createManagedConversationService(
         return { messageId: message.messageId, createdAt: message.createdAt };
       });
     },
+    dispatchedSidechatResult: (context, conversationId) =>
+      read(context, (state) => dispatchedSidechatResult(state, conversationId)),
+    sidechatHandoff: (context, conversationId) =>
+      read(context, async (state) => {
+        const record = await state.get(sidechatHandoffCollection, conversationId);
+        return record && sidechatHandoffView(record);
+      }),
     appendExternalMessage(context, input) {
-      identifier(input.messageKey);
-      textInput(input.text, 32_000);
-      textInput(input.sourceRef, 1000);
+      return transaction(context, (state) => appendExternalMessageInState(state, input));
+    },
+    appendExternalMessageIf(context, options: ConditionalExternalMessageOptions) {
       return transaction(context, async (state) => {
-        await requireConversation(state, input.conversationId);
-        const externalKey = digest([input.conversationId, input.messageKey]);
-        if (
-          (await state.get('conversation-deliveries', externalKey)) ||
-          (await state.get('conversation-steering', externalKey)) ||
-          (
-            await state.work({
-              conversationId: input.conversationId,
-              clientMessageId: input.messageKey,
-              limit: 1,
-            })
-          )[0]
-        )
-          throw new ApplicationError('conflict', 'Message key already used for delivery');
-        const previous = await state.get('conversation-external', externalKey);
-        let message: MessageView;
-        if (previous) {
-          if (previous.digest !== digest(input))
-            throw new ApplicationError('conflict', 'External message key reused');
-          message = (await state.message(input.conversationId, previous.messageId))!;
-        } else {
-          message = await append(state, {
-            conversationId: input.conversationId,
-            role: 'system',
-            text: input.text,
-            sourceRef: input.sourceRef,
-            ...(input.transcriptOnly && { transcriptOnly: true }),
-          });
-          await state.insert('conversation-external', externalKey, {
-            digest: digest(input),
-            messageId: message.messageId,
-          });
-        }
-        const prefix = `speak:${input.conversationId}:`;
-        if (input.sourceRef.startsWith(prefix)) {
-          const deadline = performance.now() + 100;
-          const midnight = new Date(message.createdAt);
-          midnight.setHours(0, 0, 0, 0);
-          const dayStart = midnight.toISOString();
-          const recentMessages = await state.messages({ latest: true, limit: 257 });
-          const end = recentMessages.length;
-          const since = new Date(Date.parse(message.createdAt) - 2 * 60 * 60 * 1000).toISOString();
-          let last2h = 0,
-            sinceHuman = 0,
-            sawHuman = false;
-          for (let i = end - 1; i >= 0; i--) {
-            // Optional receipt metadata: omit incomplete counts, including on replay.
-            if (end - i > 256 || performance.now() >= deadline) return message;
-            const row = recentMessages[i]!;
-            if (row.createdAt < dayStart) break;
-            if (row.conversationId !== message.conversationId || row.seq > message.seq) continue;
-            const recent = row.createdAt >= since;
-            if (!recent && sawHuman) break;
-            if (row.role === 'user' && !row.origin) {
-              if (sinceHuman < 5) return message;
-              sawHuman = true;
-            }
-            if (row.sourceRef?.startsWith(prefix)) {
-              if (recent) last2h++;
-              if (!sawHuman) sinceHuman++;
-            }
-          }
-          if (sinceHuman < 5 || performance.now() >= deadline) return message;
-          return { ...message, speakBudget: { last2h, sinceHuman } };
-        }
+        const input = await options.prepare(state.tx);
+        if (!input) return null;
+        const message = await appendExternalMessageInState(state, input);
+        await options.onAppended?.(state.tx, message);
         return message;
       });
     },
@@ -3449,6 +3732,7 @@ export function createManagedConversationService(
     async tryPauseDispatch(isIdle) {
       if (closed || stopping || dispatchPaused || !isIdle()) return false;
       dispatchPaused = true;
+      for (const cancel of retryCancels) cancel();
       await Promise.allSettled([...lanes.values()]);
       if (!stopping && isIdle()) return true;
       dispatchPaused = false;
@@ -3458,6 +3742,7 @@ export function createManagedConversationService(
     close() {
       return (closing ??= (async () => {
         stopping = true;
+        for (const cancel of retryCancels) cancel();
         titleShutdown.abort();
         clearInterval(timer);
         try {
