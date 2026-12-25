@@ -174,9 +174,9 @@ For two routine background text updates classified as `digest` before 18:00 on t
 
 ## Verify profile edits
 
-In a test account with a learned preference, open the user profile in the desktop archive. Type a manual note, then edit a preference and save it. The note stays in the editor until you save or cancel it separately. Open a preference to see its source and confirm deletion.
+Open the user profile in the desktop archive with a test account that has a learned preference. Edit the preference and add a note in the same Markdown field. Save and reopen the profile. Check that both changes persist. If another writer changes the file, reload and verify that your draft survives until you explicitly replace the newer version or cancel.
 
-The user profile response includes `profileEntries` when the Runtime can match the generated section of `USER.md` to stored memories. Use the entry ID and the latest record revision for edits. If the section is out of sync, reload before editing.
+The editor saves against the original file text. The Runtime preserves the communication language. New memories can be appended without restoring the previous entries. The profile response still includes `profileEntries` for a matching generated section. Use the memory library to inspect sources, correct a record or delete it.
 
 ## Desktop analytics
 
