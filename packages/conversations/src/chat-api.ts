@@ -40,6 +40,10 @@ export interface ChatService {
     context: RequestContext,
     page?: { limit: number; before?: string; onlyId?: string; archived?: boolean },
   ): Promise<import('@hi-harness/contracts').SidechatWorkspace>;
+  forkSidechat(
+    context: RequestContext,
+    input: import('@hi-harness/contracts').ForkSidechatInput,
+  ): Promise<ChatSnapshot>;
   manageSidechats(
     context: RequestContext,
     command: import('@hi-harness/contracts').SidechatCommand,
@@ -56,6 +60,7 @@ export interface ChatService {
     context: RequestContext,
     profileId: string,
     clientConversationId: string,
+    dispatchPermission?: import('@hi-harness/contracts').RuntimePermission | null,
   ): Promise<ChatSnapshot>;
   historySessions(
     context: RequestContext,
@@ -106,6 +111,12 @@ export interface ChatService {
   goal(context: RequestContext, input: OpenGoalConversationInput): Promise<ChatSnapshot>;
   /** 兼容旧客户端，等同于 main。 */
   create(context: RequestContext, profileId: string): Promise<ChatSnapshot>;
+  /** Resolve one desktop file action against its original, host-recorded scope. */
+  fileRoot?(
+    context: RequestContext,
+    conversationId: string,
+    source: { messageId: string } | { artifactId: string } | { runId: string },
+  ): Promise<string | undefined>;
   /** 默认只含最近 200 条消息，limit 可加大。 */
   get(
     context: RequestContext,
@@ -171,8 +182,6 @@ export interface ConversationQuery {
 }
 
 export interface RuntimeConversationOptions {
-  /** Host-selected local history. Only visible to contexts authorized for this Codex profile. */
-  externalCodex?: { profileId: string; home: string };
   prepareSessionInstructions?(
     context: RequestContext,
     input: Parameters<import('./ports.js').ConversationContextPort['compile']>[1],
@@ -212,6 +221,8 @@ export interface RuntimeConversationOptions {
     event: import('@hi-harness/contracts').RuntimeEvent,
   ): void;
   storage: import('@hi-harness/storage').StorageService;
+  /** Absolute private data directory for long sidechat transcripts. */
+  handoffDirectory?: string;
   runtimes: import('@hi-harness/runtime').ConfiguredRuntimeHost;
   context?: import('./ports.js').ConversationContextPort;
   authorizeDispatch?(context: RequestContext): Promise<void>;

@@ -10,6 +10,7 @@ export const runtimeKinds = [
   'antigravity',
   'gemini',
   'dsh',
+  'qwen-code',
 ] as const;
 export const installableHarnessKinds = [
   'codex',
@@ -20,16 +21,61 @@ export const installableHarnessKinds = [
   'antigravity',
   'gemini',
   'dsh',
+  'qwen-code',
 ] as const;
 export type InstallableHarnessKind = (typeof installableHarnessKinds)[number];
+/** Latest in-memory snapshot for one managed install or update on the Runtime host. */
+export interface HarnessInstallProgress {
+  kind: InstallableHarnessKind;
+  /** Changes on a new attempt, including a user-initiated retry. */
+  attemptId: string;
+  phase:
+    | 'preparing'
+    | 'downloading'
+    | 'installing'
+    | 'checking'
+    | 'succeeded'
+    | 'failed'
+    | 'cancelled';
+  cancellable?: boolean;
+  activity?:
+    | 'npm'
+    | 'node'
+    | 'package'
+    | 'dependencies'
+    | 'verifying'
+    | 'extracting'
+    | 'scripts'
+    | 'retrying';
+  /** Bytes for the current download only. A runtime dependency may download during preparation. */
+  download?: {
+    receivedBytes: number;
+    totalBytes?: number;
+    totalKind: 'exact' | 'estimated' | 'unknown';
+    bytesPerSecond?: number;
+  };
+  /** Sanitized failure code. Never include a command, URL or raw process output. */
+  errorCode?: string;
+}
 export interface OpenCodeSetupStatus {
   hasCredentials: boolean;
   /** Run on the Runtime host in the same OpenCode environment as the managed CLI. */
   command: string;
 }
+export interface HarnessInstallPlan {
+  /** May be a version range when the installer resolves a release on demand. */
+  version?: string;
+  /** Application and dependencies only. A private Node runtime downloads separately. */
+  estimatedBytes?: number;
+  privateNode?: boolean;
+}
 export type HarnessInstallationStatus = Partial<Record<InstallableHarnessKind, boolean>> & {
+  /** Managed installation defaults on this host, returned by the full administrator query. */
+  installPlans?: Partial<Record<InstallableHarnessKind, HarnessInstallPlan>>;
   /** Only administrators receive the login command, which can include a private host path. */
   claudeCodeLoginCommand?: string;
+  /** Shell command that launches Qwen Code on the Runtime host for /auth sign-in. */
+  qwenCodeSignInCommand?: string;
   /** Usable default on the Runtime host, across supported transports. */
   openCodeVersion?: string;
   /** Version of a local OpenCode CLI with a verified ACP connection. */
@@ -380,6 +426,7 @@ export function runtimeSessionConfigurationKey(
   return JSON.stringify([
     ...(includeSystemPrompt ? [value?.systemPrompt ?? ''] : []),
     value?.cwd ?? null,
+    ...(value?.managedWorkspace ? [{ managedWorkspace: true }] : []),
     value?.toolNames === undefined ? null : [...value.toolNames].sort(),
     ...(includeModel && value?.model ? [value.model.provider ?? null, value.model.id] : []),
     ...(includeModel && value?.model?.reasoningEffort

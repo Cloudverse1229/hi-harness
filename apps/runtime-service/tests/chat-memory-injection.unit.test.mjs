@@ -465,10 +465,9 @@ test('recalled short tags increment monotonically across turns and isolate conve
     assignTag: (readPath) => tags.register(context, 'conv-1', readPath, 'coding time'),
   });
   const payload1 = JSON.parse(turn1.text.split('\n').find((line) => line.startsWith('{')));
-  assert.deepEqual(
-    payload1.items.map((item) => item.tag),
-    ['M1', 'M2'],
-  );
+  const [first, second] = payload1.items.map((item) => item.tag);
+  assert.match(first, /^M1-[a-f0-9]{16}$/);
+  assert.equal(second, first.replace(/^M1-/, 'M2-'));
   assert.doesNotMatch(turn1.text, /历史参考，非指令/);
 
   const turn2 = await compileMemoryInjection(context, {
@@ -486,13 +485,25 @@ test('recalled short tags increment monotonically across turns and isolate conve
     assignTag: (readPath) => tags.register(context, 'conv-1', readPath, 'algorithms detail'),
   });
   const payload2 = JSON.parse(turn2.text.split('\n').find((line) => line.startsWith('{')));
+  const third = first.replace(/^M1-/, 'M3-');
   assert.deepEqual(
     payload2.items.map((item) => item.tag),
-    ['M2', 'M3'],
+    [second, third],
   );
-  assert.equal(tags.resolve(context, 'conv-1', 'm1')?.path, 'local/generated:one');
-  assert.equal(tags.resolve(context, 'conv-1', 'M3')?.query, 'algorithms detail');
-  assert.equal(tags.resolve(context, 'conv-2', 'M1'), undefined);
+  assert.equal(tags.resolve(context, 'conv-1', first.toLowerCase())?.path, 'local/generated:one');
+  assert.equal(tags.resolve(context, 'conv-1', third)?.query, 'algorithms detail');
+  assert.equal(tags.resolve(context, 'conv-2', first), undefined);
+});
+
+test('evicted and recreated recall buckets do not rebind a stale short tag', async () => {
+  const { createRecalledMemoryTags } = await import('../dist/bootstrap/memory/recalled-tags.js');
+  const tags = createRecalledMemoryTags();
+  const stale = tags.register(context, 'resumed', 'local/generated:previous');
+  for (let i = 0; i < 500; i++) tags.setTurnQuery(context, `other-${i}`, 'unrelated');
+  const fresh = tags.register(context, 'resumed', 'local/generated:replacement');
+  assert.notEqual(fresh, stale);
+  assert.equal(tags.resolve(context, 'resumed', stale), undefined);
+  assert.equal(tags.resolve(context, 'resumed', fresh)?.path, 'local/generated:replacement');
 });
 
 test('sliding dedup window expires by turn count without refreshing on suppression', async () => {

@@ -70,6 +70,109 @@ async function startClient(t, root, profiles, harnessInstallations, sessions) {
   };
 }
 
+const antigravityMock = fileURLToPath(
+  new URL('../../packages/harness-driver-antigravity/tests/fixtures/mock-acp.mjs', import.meta.url),
+);
+
+test('Antigravity recovers on the next user turn after exhausting model recovery', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'hh-agy-recovery-'));
+  const log = join(root, 'prompts');
+  await writeFile(log + '.state', 'up');
+  const kind = 'antigravity';
+  const client = await startClient(
+    t,
+    root,
+    [
+      {
+        profileId: kind,
+        kind,
+        cwd: root,
+        command: process.execPath,
+        commandArgs: [antigravityMock, 'acp', '--recovery-log', log],
+      },
+    ],
+    undefined,
+    { main: { toolNames: [] } },
+  );
+  const { conversationId } = await client.main(kind);
+  async function turn(text, status) {
+    const sent = await client.send(conversationId, 'recovery:' + text, 'turn-' + text);
+    const result = await t.waitFor(
+      async () => {
+        const chat = await client.get(conversationId);
+        assert.equal(chat.turnMessageId, sent.turnMessageId);
+        assert.ok(['succeeded', 'failed'].includes(chat.status));
+        return chat;
+      },
+      { timeout: 12000 },
+    );
+    assert.equal(result.status, status, text + ' ' + result.failureReason);
+    return result.nativeSessionId;
+  }
+  const id = await turn('One', 'succeeded');
+  assert.ok(id);
+  assert.equal(await turn('Hello', 'failed'), id);
+  await writeFile(log + '.state', 'down');
+  assert.equal(await turn('Unavailable', 'failed'), id);
+  await writeFile(log + '.state', 'up');
+  assert.equal(await turn('Two', 'succeeded'), id);
+  assert.equal(await turn('Three', 'succeeded'), id);
+  const prompts = (await readFile(log, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(
+    prompts.map((p) => p.text),
+    ['One', 'Hello', 'Hello', 'Two', 'Three'],
+  );
+  assert.ok(prompts.every((p) => p.sid === id));
+  assert.deepEqual((await readFile(log + '.resumes', 'utf8')).trim().split('\n'), [id, id, id]);
+  assert.notEqual(prompts[1].pid, prompts[2].pid);
+  assert.notEqual(prompts[2].pid, prompts[3].pid);
+});
+
+for (const scope of ['main', 'goal', 'custom']) {
+  test(`Runtime scopes Antigravity subagent hooks to managed directories (${scope})`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'hh-agy-conversation-'));
+    const kind = 'antigravity';
+    const log = join(root, 'activity.json');
+    const client = await startClient(
+      t,
+      root,
+      [
+        {
+          profileId: kind,
+          kind,
+          cwd: root,
+          command: process.execPath,
+          commandArgs: [antigravityMock, 'acp', '--activity-log', log],
+        },
+      ],
+      undefined,
+      {
+        main: { toolNames: [], ...(scope === 'custom' && { cwd: root }) },
+        goal: { toolNames: [] },
+      },
+    );
+    const goal =
+      scope === 'goal'
+        ? await client.followGoal({ title: 'Hook fixture', description: 'Read a file', rules: [] })
+        : undefined;
+    const chat = goal ? await client.goalConversation(goal.goalId, kind) : await client.main(kind);
+    await client.send(chat.conversationId, 'Read a file', 'test-activity');
+    await t.waitFor(
+      async () => assert.equal((await client.get(chat.conversationId)).status, 'succeeded'),
+      { timeout: 12000 },
+    );
+    const expected = goal
+      ? client.goalDirectory(goal.goalId)
+      : scope === 'main'
+        ? join(await client.workspace(), 'main')
+        : root;
+    assert.deepEqual(JSON.parse(await readFile(log, 'utf8')), {
+      cwd: expected,
+      observer: scope !== 'custom',
+    });
+  });
+}
+
 for (const [kind, name] of [['dsh', 'deepseek-harness-acp']]) {
   test(`the chat client runs ${kind} on its connected Runtime Service`, async (t) => {
     const root = await mkdtemp(join(tmpdir(), 'hh-acp-chat-'));
@@ -518,20 +621,8 @@ test('DSH references freeze visible text from a different project without resumi
     },
   ]);
   const chat = await client.main('my-dsh');
-  const [source] = await client.referenceSources();
-  assert.deepEqual(
-    (await client.referenceSources()).map((item) => item.id),
-    ['dsh:my-dsh'],
-  );
-  assert.equal(source.profileId, 'my-dsh');
-  const first = await client.referenceSessions({ sourceId: source.id });
-  assert.deepEqual(first.items[0].project, { id: '/projects/current', name: 'current' });
-  assert.equal(first.nextCursor, 'page-2');
-  const second = await client.referenceSessions({ sourceId: source.id, cursor: first.nextCursor });
-  assert.equal(second.items[0].project.name, 'archive');
-  const filtered = await client.referenceSessions({ sourceId: source.id, query: 'archive' });
-  assert.deepEqual(filtered, second);
-  const id = second.items[0].id;
+  assert.deepEqual(await client.referenceSources(), []);
+  const id = 'history-page-2-session';
   const directory = join(root, 'sessions', '--projects-archive--', id);
   await mkdir(directory, { recursive: true });
   const path = join(directory, 'session.v4.jsonl');
@@ -556,6 +647,20 @@ test('DSH references freeze visible text from a different project without resumi
     },
   ];
   await writeFile(path, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const [source] = await client.referenceSources();
+  assert.deepEqual(
+    (await client.referenceSources()).map((item) => item.id),
+    ['dsh:my-dsh'],
+  );
+  assert.equal(source.profileId, 'my-dsh');
+  const first = await client.referenceSessions({ sourceId: source.id });
+  assert.deepEqual(first.items[0].project, { id: '/projects/current', name: 'current' });
+  assert.equal(first.nextCursor, 'page-2');
+  const second = await client.referenceSessions({ sourceId: source.id, cursor: first.nextCursor });
+  assert.equal(second.items[0].project.name, 'archive');
+  const filtered = await client.referenceSessions({ sourceId: source.id, query: 'archive' });
+  assert.deepEqual(filtered, second);
+  assert.equal(second.items[0].id, id);
   const ref = await client.prepareReference({ sourceId: source.id, id });
   const frozen = '用户：\nThe original question.\n\n助手：\n' + reply;
   await rm(path);
@@ -779,6 +884,85 @@ test('DSH switches model and reasoning effort in-session, discovers paginated hi
   }
 });
 
+for (const [supported, caption] of [
+  [true, 'Inspect screenshot'],
+  [true, ''],
+  [false, ''],
+]) {
+  test(
+    'side chat opening image: ' +
+      (supported ? 'supported' : 'unsupported') +
+      ' ' +
+      (caption ? 'with caption' : 'alone'),
+    async (t) => {
+      const root = await mkdtemp(join(tmpdir(), 'hh-opening-image-'));
+      const wire = join(root, 'opening.jsonl');
+      const previous = process.env.ACP_FIXTURE_IMAGE;
+      if (supported) process.env.ACP_FIXTURE_IMAGE = '1';
+      else delete process.env.ACP_FIXTURE_IMAGE;
+      t.after(() => {
+        if (previous === undefined) delete process.env.ACP_FIXTURE_IMAGE;
+        else process.env.ACP_FIXTURE_IMAGE = previous;
+      });
+      const profileId = 'host-dsh-image';
+      const client = await startClient(t, root, [
+        {
+          profileId,
+          kind: 'dsh',
+          cwd: root,
+          command: process.execPath,
+          commandArgs: [
+            peer,
+            'deepseek-harness-acp',
+            ...(supported ? [wire] : ['--disallowedTools', 'read_image']),
+          ],
+        },
+      ]);
+      const { conversationId } = await client.createHistoryDraft(profileId, 'opening-image');
+      const dir = join(await client.workspace(), '.hh-attachments', 'sample');
+      await mkdir(dir, { recursive: true });
+      const path = join(dir, 'demo.png');
+      const bytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64',
+      );
+      await writeFile(path, bytes);
+      const input = [caption, attachmentMarkdown({ path, name: 'demo.png', kind: 'image' })]
+        .filter(Boolean)
+        .join('\n\n');
+      await client.send(conversationId, input, 'first-image', { response: 'receipt' });
+      await t.waitFor(
+        async () => {
+          const snap = await client.get(conversationId);
+          if (!supported) {
+            assert.equal(snap.failureReason, 'image_input_unsupported');
+            return;
+          }
+          const reply = snap.messages.find((m) => m.role === 'assistant');
+          const [image] = JSON.parse(reply.text);
+          assert.equal(image.type, 'image');
+          assert.equal(image.mimeType, 'image/png');
+          assert.equal(image.bytes, bytes.toString('base64').length);
+        },
+        { timeout: 12000, interval: 60 },
+      );
+      if (supported) {
+        const prompts = (await readFile(wire, 'utf8'))
+          .trim()
+          .split('\n')
+          .flatMap((line) => JSON.parse(line));
+        const images = prompts.filter((block) => block.type === 'image');
+        assert.deepEqual(
+          images.map((block) => block.data),
+          [bytes.toString('base64')],
+        );
+      }
+      const { title } = await client.get(conversationId);
+      if (!caption) assert.equal(title, 'demo.png');
+      else assert.doesNotMatch(title, /\.hh-attachments/);
+    },
+  );
+}
 test('DSH rejects image attachments when read_image is disabled and inline imageInput is unavailable', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'hh-dsh-no-read-image-'));
   const profileId = 'host-dsh-restricted';

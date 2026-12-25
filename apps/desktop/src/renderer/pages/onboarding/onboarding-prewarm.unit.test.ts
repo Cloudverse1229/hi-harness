@@ -63,7 +63,10 @@ test('beginAgentScan batches /v1/runtime-profiles?view=selection and falls back 
   ];
   const probes = [
     { kind: 'claude-code', desktopMain: undefined },
+    { kind: 'antigravity', desktopMain: undefined },
+    { kind: 'gemini', desktopMain: undefined },
     { kind: 'dsh', desktopMain: undefined },
+    { kind: 'qwen-code', desktopMain: undefined },
   ];
   const calls: Array<{
     kind: RuntimeKind | undefined;
@@ -99,7 +102,7 @@ test('beginAgentScan batches /v1/runtime-profiles?view=selection and falls back 
     { kind: undefined, desktopMain: 'selection' },
     ...probes,
     ...runtimeKinds
-      .filter((kind) => kind !== 'dsh' && kind !== 'claude-code')
+      .filter((kind) => !probes.some((probe) => probe.kind === kind))
       .map((kind) => ({ kind, desktopMain: 'selection' as const })),
   ]);
   assert.deepEqual(fallback.profiles, [codex]);

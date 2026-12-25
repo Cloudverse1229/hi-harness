@@ -13,6 +13,16 @@ import { readConfig, startRuntimeService } from '../../apps/runtime-service/dist
 import { createManagedHarnesses } from '../../apps/runtime-service/dist/launch/managed-harnesses.js';
 
 const token = () => randomBytes(32).toString('base64url');
+const progress = [
+  {
+    kind: 'dsh',
+    attemptId: 'attempt-1',
+    phase: 'downloading',
+    download: { receivedBytes: 8192, totalBytes: 32768, totalKind: 'estimated' },
+  },
+  { kind: 'pi', attemptId: 'attempt-2', phase: 'checking' },
+];
+const plans = { dsh: { estimatedBytes: 32768, privateNode: true } };
 const localAccount = (accountId, manageHarnesses) => ({
   tenantId: 'test-tenant',
   accountId,
@@ -41,6 +51,9 @@ async function start(t, accounts, extra = {}, profiles = []) {
   const calls = [];
   const probes = [];
   const installations = {
+    progress: () => progress,
+    cancelInstall: async (kind, attemptId) => kind === 'dsh' && attemptId === 'attempt-1',
+    installPlans: () => plans,
     discover: async (kind) => {
       probes.push(kind);
       return kind === 'codex' ? { command: '/test/codex', args: [], version: '1.0.0' } : undefined;
@@ -206,9 +219,20 @@ test('zero-profile Runtime separates installation privileges from account-scoped
     antigravity: false,
     gemini: false,
     dsh: false,
+    'qwen-code': false,
     canManage: false,
   });
   assert.equal((await request(member.token, '/codex')).status, 403);
+  const beforePoll = probes.length;
+  assert.equal((await request(member.token, '/progress')).status, 403);
+  assert.deepEqual(await request(admin.token, '/progress'), { status: 200, body: progress });
+  const cancel = '/dsh/install/cancel';
+  const current = { attemptId: 'attempt-1' };
+  assert.equal((await request(member.token, cancel, current)).status, 403);
+  assert.equal((await request(admin.token, cancel, {})).status, 400);
+  assert.equal((await request(admin.token, cancel, { attemptId: 'stale' })).status, 400);
+  assert.deepEqual(await request(admin.token, cancel, current), { status: 200, body: {} });
+  assert.equal(probes.length, beforePoll);
   assert.equal((await request(member.token, '/opencode/setup')).status, 403);
   assert.equal((await request(member.token, '/gemini/setup')).status, 403);
   assert.equal((await request(member.token, '/antigravity/setup')).status, 403);
@@ -229,7 +253,9 @@ test('zero-profile Runtime separates installation privileges from account-scoped
   const missing = await request(member.token, '/openclaw/connect', {});
   assert.equal(missing.status, 503);
   assert.deepEqual(calls, []);
-  assert.equal((await request(admin.token)).body.canManage, true);
+  const adminStatus = (await request(admin.token)).body;
+  assert.equal(adminStatus.canManage, true);
+  assert.deepEqual(adminStatus.installPlans, plans);
   assert.equal((await request(admin.token, '/codex')).body.localAccountKey, 'test-account-key');
   assert.equal((await request(member.token, '/dsh/install', {})).status, 403);
   assert.equal((await request(admin.token, '/pi/install', {})).status, 200);
@@ -495,6 +521,9 @@ test('signed-in employee keeps account scope; only an owned desktop can use its 
         return response.body;
       },
     });
+    const snapshots = await client.harnessInstallProgress();
+    if (ownsManagementTarget) assert.deepEqual(snapshots, progress);
+    assert.equal((await call('/progress', 'POST')).status, 403);
     for (const kind of ['antigravity', 'gemini']) {
       const setup = await client.harnessSetupStatus(kind);
       const cleared = await client.configureGemini({ clear: true }, kind);
@@ -527,13 +556,20 @@ test('the desktop proxy supports Antigravity setup and Claude Code installation 
   const member = localAccount('member');
   let antigravityInstalled = false;
   let claudeInstalled = false;
+  let qwenInstalled = false;
   const claudeEntry = { command: "/test/Ada's tools/claude.exe", args: [], version: '2.1.348' };
+  let qwenEntry = {
+    command: "/test/Ada's tools/node",
+    args: ["/test/Ada's tools/qwen/cli-entry.js"],
+    version: '0.30.9',
+  };
   const installations = {
     discover: async (kind) => {
       if (kind === 'codex') return { command: '/test/codex', args: [], version: '1.0.0' };
       if (kind === 'antigravity' && antigravityInstalled)
         return { command: '/test/agy', args: [], version: '1.5.26' };
       if (kind === 'claude-code' && claudeInstalled) return claudeEntry;
+      if (kind === 'qwen-code' && qwenInstalled) return qwenEntry;
       return undefined;
     },
     install: async (kind) => {
@@ -541,6 +577,10 @@ test('the desktop proxy supports Antigravity setup and Claude Code installation 
       if (kind === 'claude-code') {
         claudeInstalled = true;
         return claudeEntry;
+      }
+      if (kind === 'qwen-code') {
+        qwenInstalled = true;
+        return qwenEntry;
       }
       return { version: '1.5.26' };
     },
@@ -647,4 +687,28 @@ test('the desktop proxy supports Antigravity setup and Claude Code installation 
     assert.equal(body['claude-code'], true);
     assert.ok(!('claudeCodeLoginCommand' in body));
   }
+
+  assert.equal((await request(member.token, '/qwen-code/install', {})).status, 403);
+  assert.deepEqual(await client.installHarness('qwen-code'), { version: '0.30.9' });
+  const expectedQwenManaged =
+    process.platform === 'win32'
+      ? "& '/test/Ada''s tools/node' '/test/Ada''s tools/qwen/cli-entry.js'"
+      : "'/test/Ada'\\''s tools/node' '/test/Ada'\\''s tools/qwen/cli-entry.js'";
+  for (const status of [
+    await client.harnessInstallation('qwen-code'),
+    await client.harnessInstallations(),
+  ]) {
+    assert.equal(status['qwen-code'], true);
+    assert.equal(status.qwenCodeSignInCommand, expectedQwenManaged);
+  }
+  for (const path of ['', '/qwen-code/status']) {
+    const { body } = await request(member.token, path);
+    assert.equal(body['qwen-code'], true);
+    assert.ok(!('qwenCodeSignInCommand' in body));
+  }
+  qwenEntry = { command: '/test/qwen', args: [], version: '0.30.9' };
+  assert.equal(
+    (await client.harnessInstallation('qwen-code')).qwenCodeSignInCommand,
+    process.platform === 'win32' ? "& '/test/qwen'" : "'/test/qwen'",
+  );
 });
