@@ -203,6 +203,7 @@ export interface AcpSessionResult {
 }
 
 export interface AcpStartOptions {
+  managedWorkspace?: true;
   command: string;
   args: readonly string[];
   cwd: string;
@@ -1000,7 +1001,7 @@ export abstract class AcpSessionDriver implements DriverPort {
     cwd: string,
     sessionEnv?: Snapshot['env'],
     signal?: AbortSignal,
-    startContext: { hasTools?: boolean; modelId?: string } = {},
+    startContext: { hasTools?: boolean; modelId?: string; managedWorkspace?: true } = {},
   ): Promise<{ client: AcpClient; info: AcpInitializeResult; env: NodeJS.ProcessEnv }> {
     const command = this.options.command || this.defaultCommand;
     const args = this.buildStartArgs({
@@ -1013,6 +1014,7 @@ export abstract class AcpSessionDriver implements DriverPort {
       args,
       cwd,
       env,
+      ...(startContext.managedWorkspace && { managedWorkspace: true }),
       handshakeTimeoutMs: Math.min(this.options.timeoutMs ?? 30_000, 30_000),
     });
     return { ...started, env };
@@ -1176,6 +1178,8 @@ export abstract class AcpSessionDriver implements DriverPort {
       existing &&
       (!existing.client.alive ||
         existing.quarantined ||
+        (existing.snapshot.managedWorkspace && existing.snapshot.cwd !== snapshot.cwd) ||
+        existing.snapshot.managedWorkspace !== snapshot.managedWorkspace ||
         existing.activeSystemPrompt !== (snapshot.systemPrompt ?? '') ||
         (snapshot.tools.length > 0 && !existing.bridge));
     if (existing && !needsReopen) {
@@ -1206,6 +1210,9 @@ export abstract class AcpSessionDriver implements DriverPort {
     try {
       const started = await this.startClient(cwd, snapshot.env, undefined, {
         hasTools: Boolean(bridge),
+        ...(snapshot.managedWorkspace && snapshot.cwd && snapshot.purpose !== 'sidechat'
+          ? { managedWorkspace: true }
+          : {}),
         ...(targetModelId ? { modelId: targetModelId } : {}),
       });
       client = started.client;
