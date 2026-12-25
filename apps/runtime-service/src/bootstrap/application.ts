@@ -7,6 +7,7 @@ import {
   acpEntryIdentity,
   claudeCodeLoginCommand,
   openCodeTransport,
+  qwenCodeSignInCommand,
   harnessKinds,
   installPluginPackage,
   latestPluginRelease,
@@ -2927,18 +2928,22 @@ async function startWithProvider(
             kinds.map(async (kind) => {
               const entry = await installs.discover(kind, true);
               if (
-                requestedKind &&
-                (kind === 'dsh' || kind === 'claude-code' || kind === 'opencode')
+                kind === 'dsh' ||
+                kind === 'claude-code' ||
+                kind === 'opencode' ||
+                kind === 'qwen-code'
               )
                 await nativeRuntime?.runtimes.invalidateManagedEntry(
                   kind,
-                  await acpEntryIdentity(entry),
+                  await acpEntryIdentity(entry, { kind }),
                 );
               else if (requestedKind && (!entry || entry.unsupportedOpenCode))
                 await nativeRuntime?.runtimes.invalidateManagedEntry(kind);
               status[kind] = Boolean(entry && !entry.unsupportedOpenCode);
               if (kind === 'claude-code' && entry && canManage)
                 status.claudeCodeLoginCommand = claudeCodeLoginCommand(entry);
+              if (kind === 'qwen-code' && entry && canManage)
+                status.qwenCodeSignInCommand = qwenCodeSignInCommand(entry);
               if (kind === 'opencode' && entry?.version && !entry.unsupportedOpenCode) {
                 status.openCodeVersion = entry.version;
                 if (openCodeTransport(entry.version) === 'acp')
@@ -2962,6 +2967,7 @@ async function startWithProvider(
             kind === 'antigravity' ||
             kind === 'gemini' ||
             kind === 'dsh' ||
+            kind === 'qwen-code' ||
             (kind === 'codex' && before?.command !== entry.command)
           )
             await nativeRuntime?.runtimes.invalidateManagedEntry(kind);

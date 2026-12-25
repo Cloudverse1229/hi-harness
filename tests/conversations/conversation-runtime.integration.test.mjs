@@ -3341,3 +3341,98 @@ test('digest review regression: reviewer lists and expands only eligible digests
   assert.equal(expanded.filter((id) => id === digest.messageId).length, 1);
   assert.ok(!expanded.includes(other.messageId));
 });
+
+test('appendExternalMessageIf commits caller side effects atomically and skips or rolls back cleanly', async (t) => {
+  const storage = await openSqliteStorage({ dataRoot: await directory(t) });
+  const conversations = createConversationService({
+    storage,
+    runtimeProfileId: 'test',
+    authorizeDispatch: async () => {},
+  });
+  t.after(async () => {
+    await conversations.close();
+    await storage.close();
+  });
+  const main = await conversations.main(owner);
+  const cursorBefore = await conversations.syncCursor(owner);
+
+  // 1. prepare returning null appends nothing and does not advance the conversation cursor.
+  const skipped = await conversations.appendExternalMessageIf(owner, {
+    async prepare() {
+      return null;
+    },
+  });
+  assert.equal(skipped, null);
+  assert.equal(await conversations.syncCursor(owner), cursorBefore);
+  assert.equal((await conversations.snapshot(owner)).messages.length, 0);
+
+  // 2. Seed a caller record; throwing inside onAppended rolls back BOTH the message and sidecar update.
+  await storage.transaction(owner, (tx) =>
+    tx.put('test-external-gates', {
+      id: 'gate-1',
+      expectedRevision: null,
+      value: { status: 'pending' },
+    }),
+  );
+  await assert.rejects(
+    conversations.appendExternalMessageIf(owner, {
+      async prepare(tx) {
+        const row = await tx.get('test-external-gates', 'gate-1');
+        if (!row) return null;
+        return {
+          conversationId: main.conversationId,
+          messageKey: 'cond-rollback-1',
+          sourceRef: 'test:rollback-1',
+          text: 'Must roll back',
+        };
+      },
+      async onAppended(tx, message) {
+        await tx.put('test-external-gates', {
+          id: 'gate-1',
+          expectedRevision: 1,
+          value: { status: 'done', messageId: message.messageId },
+        });
+        throw new Error('simulated_on_appended_failure');
+      },
+    }),
+    /simulated_on_appended_failure/,
+  );
+  assert.equal(
+    await conversations.findExternalMessage(owner, main.conversationId, 'cond-rollback-1'),
+    null,
+  );
+  assert.equal((await conversations.snapshot(owner)).messages.length, 0);
+  assert.equal(
+    (await storage.transaction(owner, (tx) => tx.get('test-external-gates', 'gate-1')))?.value
+      .status,
+    'pending',
+  );
+
+  // 3. Happy path commits external message and caller record update atomically in one transaction.
+  const appended = await conversations.appendExternalMessageIf(owner, {
+    async prepare(tx) {
+      const row = await tx.get('test-external-gates', 'gate-1');
+      if (!row || row.value.status !== 'pending') return null;
+      return {
+        conversationId: main.conversationId,
+        messageKey: 'cond-commit-1',
+        sourceRef: 'test:commit-1',
+        text: 'Committed atomically',
+      };
+    },
+    async onAppended(tx, message) {
+      await tx.put('test-external-gates', {
+        id: 'gate-1',
+        expectedRevision: 1,
+        value: { status: 'done', messageId: message.messageId },
+      });
+    },
+  });
+  assert.ok(appended);
+  assert.equal(appended.text, 'Committed atomically');
+  const gateAfter = await storage.transaction(owner, (tx) =>
+    tx.get('test-external-gates', 'gate-1'),
+  );
+  assert.deepEqual(gateAfter?.value, { status: 'done', messageId: appended.messageId });
+  assert.equal((await conversations.snapshot(owner)).messages.length, 1);
+});
