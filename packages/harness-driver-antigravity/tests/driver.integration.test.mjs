@@ -23,9 +23,13 @@ import { fileURLToPath } from 'node:url';
 import {
   ActionUnavailableError,
   createHarness,
+  Harness,
   RunNotActiveError,
 } from '@hi-harness/harness-adapter';
 import { observeSubagents } from '../dist/adapters/antigravity-hooks.js';
+
+import { AcpRpcError } from '@hi-harness/harness-adapter/driver-acp';
+import { AntigravityDriver } from '../dist/index.js';
 
 const fixture = join(dirname(fileURLToPath(import.meta.url)), 'fixtures/mock-acp.mjs');
 
@@ -1097,4 +1101,370 @@ test('Antigravity includes cachedReadTokens in total inputTokens for usage updat
   ]);
 
   await harness.closeSession(session.id);
+});
+
+test('Antigravity child activity prevents replay after a missing plan model', async (t) => {
+  const { cwd, options } = activityWorkspace(t);
+  const prompts = recordPrompts(t);
+  const harness = createScriptedHarness({
+    cwd,
+    env: { ...prompts.env, MOCK_MODEL_FAULT: 'child-model' },
+  });
+  t.after(() => harness.dispose());
+  const session = await harness.createConversation(options);
+  const result = await harness.run(session.id, 'CHILD_ACTIVITY');
+  assert.equal(prompts.read().length, 1);
+  assert.equal(result.status, 'failed');
+  assert.match(result.failureDetails, /plan model not specified/);
+});
+
+test('Antigravity fails without replay for a missing plan model on an accepted steer', async (t) => {
+  const prompts = recordPrompts(t);
+  const harness = createScriptedHarness({ env: prompts.env });
+  t.after(() => harness.dispose());
+  const session = await harness.createConversation();
+  const handle = harness.startRun(session.id, 'HANG');
+  await handle.accepted;
+  assert.equal((await harness.steer(handle.id, 'STEER_MODEL_ERROR')).status, 'accepted');
+  const result = await handle.result;
+  assert.equal(prompts.read().length, 2);
+  assert.equal(result.status, 'failed');
+  assert.match(result.failureDetails, /plan model not specified/);
+});
+
+for (const control of ['STEER_AFTER_NETWORK', 'STEER_NETWORK']) {
+  test('Antigravity retains a network failure across batched prompts: ' + control, async (t) => {
+    const prompts = recordPrompts(t);
+    const harness = createScriptedHarness({ env: prompts.env });
+    t.after(() => harness.dispose());
+    const session = await harness.createConversation();
+    const handle = harness.startRun(session.id, 'HANG');
+    await handle.accepted;
+    assert.equal((await harness.steer(handle.id, control)).status, 'accepted');
+    const result = await handle.result;
+    assert.equal(prompts.read().length, 2);
+    assert.match(
+      result.text,
+      control === 'STEER_NETWORK'
+        ? /Original answer.*network issue/s
+        : /network issue.*Follow-up answer/s,
+    );
+    assert.equal(result.status, 'failed');
+    assert.equal(result.failureReason, 'model_service_unavailable');
+  });
+}
+
+for (const fault of ['network', 'network-tool', 'network-quote']) {
+  test('Antigravity offline notice: ' + fault, async (t) => {
+    const prompts = recordPrompts(t);
+    const harness = createScriptedHarness({ env: { ...prompts.env, MOCK_MODEL_FAULT: fault } });
+    t.after(() => harness.dispose());
+    const session = await harness.createConversation({ model: { id: 'claude-opus-5-5-high' } });
+    const handle = harness.startRun(session.id, 'Hello');
+    let tools = 0;
+    let streamed = '';
+    for await (const event of handle.events()) {
+      if (event.type === 'tool.started') tools++;
+      if (event.type === 'text.delta') streamed += event.text;
+    }
+    const result = await handle.result;
+    assert.equal(prompts.read().length, 1);
+    assert.equal(tools, fault === 'network-tool' ? 1 : 0);
+    assert.equal(streamed, result.text);
+    if (fault === 'network-quote') {
+      assert.equal(result.status, 'completed');
+      assert.match(result.text, /network issue.*you asked about/s);
+    } else {
+      assert.equal(result.status, 'failed');
+      assert.match(result.failureDetails, /network issue connecting to the server/);
+    }
+  });
+}
+
+for (const fault of [
+  'empty',
+  'once',
+  'rpc',
+  'short',
+  'crlf',
+  'bare',
+  'bare-lf',
+  'bare-crlf',
+  'persistent',
+  'tool',
+  'quote',
+  'disconnect',
+]) {
+  test('Antigravity model startup: ' + fault, async (t) => {
+    const prompts = recordPrompts(t);
+    const harness = createScriptedHarness({
+      env: { MOCK_MODEL_FAULT: fault, MOCK_ACP_PROMPT_LOG: prompts.env.MOCK_ACP_PROMPT_LOG },
+    });
+    t.after(() => harness.dispose());
+    const session = await harness.createConversation({
+      model: { id: 'claude-opus-5-5-high' },
+      permission: 'auto',
+    });
+    const handle = harness.startRun(session.id, 'Hello');
+    let streamed = '';
+    const deltas = [];
+    let tools = 0;
+    for await (const event of handle.events()) {
+      if (event.type === 'text.delta') {
+        streamed += event.text;
+        deltas.push(event.text);
+      }
+      if (event.type === 'tool.started') tools++;
+    }
+    const result = await handle.result;
+    if (['persistent', 'tool', 'disconnect'].includes(fault)) {
+      assert.equal(result.status, 'failed');
+      assert.match(result.failureDetails, /plan model not specified/);
+      assert.equal(tools, fault === 'tool' ? 1 : 0);
+    } else {
+      assert.equal(result.status, 'completed');
+      assert.match(
+        result.text,
+        fault === 'quote'
+          ? /plan model not specified.*you asked about/s
+          : /model=claude-opus-5-5-high mode=accept-edits.*msg=Hello/,
+      );
+    }
+    assert.equal(streamed, result.text);
+    if (fault === 'quote') {
+      assert.equal(deltas.length, 2);
+      assert.equal(deltas[1], ' More details.');
+    } else assert.doesNotMatch(streamed, /plan model not specified/);
+    const attempts = prompts.read();
+    assert.equal(
+      attempts.length,
+      ['once', 'rpc', 'short', 'crlf', 'bare', 'bare-lf', 'bare-crlf', 'persistent'].includes(fault)
+        ? 2
+        : 1,
+    );
+    if (fault === 'once') {
+      assert.notEqual(attempts[0].pid, attempts[1].pid);
+      assert.equal(attempts[0].sid, session.nativeId);
+      assert.equal(attempts[1].sid, session.nativeId);
+      assert.deepEqual(attempts[0].blocks, attempts[1].blocks);
+      await harness.setSessionModel(session.id);
+      assert.match((await harness.run(session.id, 'Next')).text, /model=gemini-4-neon-high/);
+    } else assert.deepEqual(attempts.at(-1), attempts[0]);
+    if (fault === 'persistent') {
+      const next = await harness.run(session.id, 'Next');
+      assert.equal(next.status, 'completed');
+      assert.match(next.text, /model=claude-opus-5-5-high/);
+      assert.ok(!harness.getSession(session.id).outcomeUnknown);
+      assert.equal(prompts.read().length, 3);
+    }
+  });
+}
+
+test('Antigravity keeps text turns available if the replacement loses image support', async (t) => {
+  const prompts = recordPrompts(t);
+  const harness = createScriptedHarness({
+    env: { ...prompts.env, MOCK_MODEL_FAULT: 'once', MOCK_ACP_NO_IMAGE: 'after-prompt' },
+  });
+  t.after(() => harness.dispose());
+  const session = await harness.createConversation();
+  const inputBlocks = [
+    { type: 'text', text: 'Hello' },
+    { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+  ];
+  assert.equal((await harness.run(session.id, 'Hello', { inputBlocks })).status, 'failed');
+  assert.equal((await harness.run(session.id, 'Next')).status, 'completed');
+  assert.deepEqual(
+    prompts.read().map(({ sid, blocks }) => [sid, blocks]),
+    [
+      [session.nativeId, inputBlocks],
+      [session.nativeId, [{ type: 'text', text: 'Next' }]],
+    ],
+  );
+});
+
+test('Antigravity accepts model and instruction changes after a retired model worker', async (t) => {
+  const harness = createScriptedHarness({ env: { MOCK_MODEL_FAULT: 'persistent' } });
+  t.after(() => harness.dispose());
+  const session = await harness.createConversation();
+  assert.equal((await harness.run(session.id, 'Hello')).status, 'failed');
+  const model = await harness.setSessionModel(session.id, { id: 'claude-opus-5-5-high' });
+  assert.equal(model.nativeId, session.nativeId);
+  assert.match((await harness.run(session.id, 'Next')).text, /model=claude-opus-5-5-high/);
+  assert.equal((await harness.run(session.id, 'Hello')).status, 'failed');
+  const updated = await harness.setSessionSystemPrompt(session.id, 'SYS_NEW');
+  assert.equal(updated.nativeId, session.nativeId);
+  assert.match(
+    (await harness.run(session.id, 'Again')).text,
+    /model=claude-opus-5-5-high .*sys=SYS_NEW/,
+  );
+});
+
+test('Antigravity discards a session when an unconfirmed model cannot be selected', async (t) => {
+  const harness = createScriptedHarness({
+    env: { MOCK_MODEL_FAULT: 'empty', MOCK_REJECT_MODEL: 'missing' },
+  });
+  t.after(() => harness.dispose());
+  await assert.rejects(
+    harness.createConversation({ model: { id: 'missing' } }),
+    /Unknown model ID/,
+  );
+  await assert.rejects(harness.createConversation(), /plan model not specified/);
+  const next = await harness.createConversation({ model: { id: 'available' } });
+  assert.match((await harness.run(next.id, 'Hello')).text, /model=available/);
+});
+
+test('Antigravity never replays after a host MCP invocation without ACP tool updates', async (t) => {
+  const harness = createScriptedHarness({ env: { MOCK_MODEL_FAULT: 'mcp' } });
+  t.after(() => harness.dispose());
+  let calls = 0;
+  harness.mount({
+    id: 'echo',
+    version: '1.0.0',
+    tools: [
+      {
+        name: 'echo_tool',
+        description: 'Echo',
+        inputSchema: { type: 'object' },
+        execute: async () => ++calls,
+      },
+    ],
+  });
+  const session = await harness.createConversation();
+  const result = await harness.run(session.id, 'CALL_MCP');
+  assert.equal(result.status, 'failed');
+  assert.equal(calls, 1);
+});
+
+test(
+  'Antigravity interrupt during worker replacement prevents replay',
+  { timeout: 5000 },
+  async (t) => {
+    const prompts = recordPrompts(t);
+    const harness = createScriptedHarness({
+      env: { MOCK_MODEL_FAULT: 'cancel', MOCK_ACP_PROMPT_LOG: prompts.env.MOCK_ACP_PROMPT_LOG },
+    });
+    t.after(() => harness.dispose());
+    const session = await harness.createConversation();
+    const handle = harness.startRun(session.id, 'Hello');
+    await handle.accepted;
+    for (let i = 0; i < 150; i++) {
+      if (existsSync(prompts.env.MOCK_ACP_PROMPT_LOG) && prompts.read().at(-1) === 'resuming')
+        break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(prompts.read().at(-1), 'resuming');
+    await harness.interrupt(handle.id);
+    assert.equal((await handle.result).status, 'cancelled');
+    assert.equal(prompts.read().length, 2);
+  },
+);
+
+test(
+  'Antigravity keeps the confirmed default and session approval across recovery',
+  { timeout: 5000 },
+  async (t) => {
+    const harness = createScriptedHarness({ env: { MOCK_MODEL_FAULT: 'once' } });
+    t.after(() => harness.dispose());
+    const session = await harness.createConversation();
+    const first = harness.startRun(session.id, 'NEED_PERMISSION');
+    const approval = await waitForEvent(first, (e) => e.type === 'approval.requested');
+    await harness.respondApproval(first.id, approval.request.id, 'allow-session');
+    assert.equal((await first.result).text, 'APPROVED');
+    assert.match((await harness.run(session.id, 'Hello')).text, /model=gemini-4-neon-high/);
+    assert.equal((await harness.run(session.id, 'NEED_PERMISSION')).text, 'APPROVED');
+  },
+);
+
+test('Antigravity keeps a startup RPC failure even if a steer was accepted', async (t) => {
+  const prompts = recordPrompts(t);
+  const harness = createScriptedHarness({ env: prompts.env });
+  t.after(() => harness.dispose());
+  const session = await harness.createConversation();
+  const handle = harness.startRun(session.id, 'STEERABLE');
+  await waitForEvent(handle, (e) => e.type === 'text.delta');
+  assert.equal((await harness.steer(handle.id, 'STEER_AFTER_MODEL_FAILURE')).status, 'accepted');
+  assert.equal((await handle.result).status, 'failed');
+  assert.equal(prompts.read().length, 2);
+});
+
+test('Antigravity keeps a standalone startup error separate from a subsequent steer reply', async (t) => {
+  const prompts = recordPrompts(t);
+  const harness = createScriptedHarness({ env: prompts.env });
+  t.after(() => harness.dispose());
+  const session = await harness.createConversation();
+  const handle = harness.startRun(session.id, 'HANG');
+  await handle.accepted;
+  await harness.steer(handle.id, 'STEER_AFTER_MODEL_TEXT');
+  assert.equal((await handle.result).status, 'failed');
+  assert.equal(prompts.read().length, 2);
+});
+
+for (const [target, reported, config, expected] of [
+  ['next', 'next', false, 'ok'],
+  ['next', 'next:high', true, 'ok'],
+  ['next', 'next-high', false, 'ok'],
+  ['next', 'next', true, 'persistent'],
+  ['next', 'nextgen', false, 'reject'],
+  ['next', 'next-other', false, 'reject'],
+  ['next', 'next:other', true, 'reject'],
+  ['MODEL_PLACEHOLDER_1', 'MODEL_PLACEHOLDER_1', false, 'reject'],
+]) {
+  test('Antigravity stale model ' + reported + ' ' + expected, async (t) => {
+    const log = recordPrompts(t);
+    const harness = createScriptedHarness({
+      env: {
+        ...log.env,
+        MOCK_MODEL_FAULT: expected === 'persistent' ? 'stale-always' : 'stale-model',
+        MOCK_ACP_CONFIG_ONLY: config ? '1' : '',
+        MOCK_REPORTED_MODEL: reported,
+      },
+    });
+    t.after(() => harness.dispose());
+    const session = await harness.createConversation();
+    const change = harness.setSessionModel(session.id, { id: target });
+    if (expected === 'ok') await change;
+    else await assert.rejects(change, /Unknown model ID/);
+    const events = log.read();
+    assert.equal(events.length, expected === 'persistent' ? 3 : expected === 'reject' ? 1 : 2);
+    if (expected !== 'reject') {
+      assert.equal(events[1].resume, session.nativeId);
+      assert.notEqual(events[1].pid, events[0].pid);
+    }
+    if (expected === 'ok')
+      assert.match((await harness.run(session.id, 'Next')).text, /model=next /);
+    if (expected === 'persistent')
+      assert.equal((await harness.run(session.id, 'Next')).status, 'completed');
+  });
+}
+
+test('A late stale-model rejection cannot retire a worker running another prompt', async (t) => {
+  const gate = Promise.withResolvers();
+  class DelayedDriver extends AntigravityDriver {
+    async applySessionModel(client, id, model, ...args) {
+      if (model !== 'next') return super.applySessionModel(client, id, model, ...args);
+      await gate.promise;
+      throw new AcpRpcError(-32602, 'Unknown model ID: next');
+    }
+  }
+  const prompts = recordPrompts(t);
+  const driver = new DelayedDriver({
+    cwd: process.cwd(),
+    command: process.execPath,
+    commandArgs: [fixture, 'acp'],
+    env: prompts.env,
+  });
+  const harness = new Harness(driver);
+  t.after(() => harness.dispose());
+  const session = await harness.createConversation();
+  // Exercise the driver directly, bypassing the Harness model-switch lock.
+  const change = driver.setModel(session.nativeId, { id: 'next' });
+  const handle = harness.startRun(session.id, 'STEERABLE');
+  await waitForEvent(handle, (event) => event.type === 'text.delta');
+  gate.resolve();
+  await assert.rejects(change, /busy/);
+  await assert.rejects(driver.setModel(session.nativeId, { id: 'next' }), /busy/);
+  assert.equal(prompts.read().length, 1);
+  assert.equal((await harness.steer(handle.id, 'finish')).status, 'accepted');
+  assert.equal((await handle.result).status, 'completed');
+  assert.equal(prompts.read().length, 2);
 });
