@@ -251,6 +251,13 @@ test('chat renders scoped images in order, loads visible ones and previews cache
     ],
     ['a tilde after backticks keeps the fence literal', '```', 'line\n```~\n' + example, '```'],
     ['a backtick after tildes keeps the fence literal', '~~~', 'line\n~~~`\n' + example, '~~~'],
+    [
+      'a four-space indent keeps the fence and following line in the code',
+      '```',
+      'before\n    ```\nafter',
+      '   ``` \t',
+    ],
+    ['a leading tab keeps a top-level fence literal', '~~~', 'before\n\t~~~\nafter', '~~~'],
     ['a trailing tab allows the fence to close', '```', 'line', '```\t'],
   ]) {
     await t.test(name, async () => {
