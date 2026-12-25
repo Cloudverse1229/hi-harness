@@ -68,7 +68,7 @@ async function setup(t, onIndex) {
       },
     );
   const svc = reopen();
-  async function send(id, text, ops, source = {}) {
+  async function send(id, text, ops, source = {}, confirmation) {
     const msg = {
       role: 'user',
       origin: 'session',
@@ -80,6 +80,8 @@ async function setup(t, onIndex) {
       text,
       ...source,
     };
+    const messages = [msg];
+    if (confirmation) messages.push({ ...msg, sourceId: id + '-confirmation', text: confirmation });
     reply = ops.map((o) =>
       o.type === 'forget' || o.type === 'delete'
         ? o
@@ -94,18 +96,26 @@ async function setup(t, onIndex) {
             occur_date: null,
             valid_to: null,
             update_time: '2026-12-08 01:00:00',
-            evidence: [{ sourceId: id, quote: text }],
+            evidence: messages.map(({ sourceId, text }) => ({ sourceId, quote: text })),
             ...o,
           },
     );
     return svc.generate(ctx, {
       environment: { now: stamp, timezone: 'Asia/Shanghai', goals: [], user: '' },
       events: [],
-      sessions: [{ conversationId: 'one', messages: [msg] }],
+      sessions: [{ conversationId: 'one', messages }],
     });
   }
   return {
     send,
+    corroborate: (id, text, confirmation, ops) =>
+      send(
+        id,
+        text,
+        ops.map((op) => ({ confidence: 0.9, ...op })),
+        {},
+        confirmation,
+      ),
     root,
     storage,
     setReply: (value) => {
@@ -123,19 +133,25 @@ async function setup(t, onIndex) {
 test('global edits and removals update visible links without rerunning the organizer', async (t) => {
   let now = Date.parse(stamp);
   t.mock.method(Date, 'now', () => now);
-  const { send, calls, indexes, svc, list, user } = await setup(t);
+  const { send, corroborate, calls, indexes, svc, list, user, store, storage } = await setup(t);
   await send('a', '以后先给结论。', [{ global: true }]);
   const [m] = await list();
   const path = m.memoryId.replaceAll(':', '-') + '.md';
   const target = { memory_path: path, type: 'merge', global: true };
   assert.equal(m.confidence, 0.7);
-  assert.match(await user(), /人工维护内容[\s\S]*\*\*回复风格\*\*：以后先给结论。.*wiki/);
+  assert.equal(m.global, false);
+  assert.equal(await user(), '# 人工维护内容\n');
+  assert.equal(indexes.length, 0);
+  const state = await storage.transaction(ctx, (tx) => tx.get('memory-state', 'current'));
+  assert.deepEqual(state.value.promotedIds, []);
+  const hit = await store.recall(ctx, { query: '结论', mode: 'keyword', rerank: false });
+  assert.ok(hit.items.some((item) => item.type === 'user'));
   await send('b', '任何回答都先给结论。', [
     {
       type: 'edit',
       edit_target: path,
       global: true,
-      target: [target],
+      target: [{ ...target, global: false }],
       confidence: 0.8,
       title: '结论优先',
     },
@@ -159,10 +175,12 @@ test('global edits and removals update visible links without rerunning the organ
   assert.deepEqual(await svc.bySource(ctx, 'a'), []);
   assert.equal((await svc.bySource(ctx, 'e')).length, 1);
   assert.doesNotMatch(await user(), /结论优先/);
-  assert.doesNotMatch(await user(), /先说背景/);
+  assert.match(await user(), /先说背景/);
   assert.equal(calls.length, 5);
   assert.equal(indexes.length, 1);
-  await send('f', '我喜欢中文回复。', [{ global: true, title: '中文回复' }]);
+  await corroborate('f', '我喜欢中文回复。', '请用中文交流。', [
+    { global: true, title: '中文回复' },
+  ]);
   assert.equal(indexes.length, 1);
   now += 12 * 60 * 60 * 1000;
   await svc.flushProfileProjections(ctx);
@@ -189,7 +207,7 @@ test('an invented scope and ordinary edits never turn questions into personal ch
 
 test('operations preserve source evidence and local calendar dates, support global reflection, and recall contextual preferences', async (t) => {
   const { send, list, user, store, svc } = await setup(t);
-  const text = '昨天我吃了西红柿，明天结束试吃。以后写周报请列出风险。';
+  const text = '昨天我吃了西红柿，明天结束试吃。以后写周报请列出风险。请先核实范围。';
   const ops = [
     {
       memory_type: 'observation',
@@ -209,6 +227,14 @@ test('operations preserve source evidence and local calendar dates, support glob
     },
   ];
   await send('fruit', text, ops);
+  const reflection = (await list()).find((m) => m.type === 'reflection');
+  await send('scope', '请先核实适用场景。', [
+    {
+      ...ops[2],
+      type: 'edit',
+      edit_target: reflection.memoryId,
+    },
+  ]);
   const a = (await list()).find((m) => m.type === 'observation');
   assert.equal(a.occurDate, '2026-12-07');
   assert.equal(a.validToDate, '2026-12-09');
@@ -287,8 +313,8 @@ test('invalid items and untrusted global flags are gracefully degraded per-item 
 });
 
 test('forgetting retires the previous document, its sources, wiki, recall and global index without storing a withdrawal', async (t) => {
-  const { send, root, svc, list, user, store, storage } = await setup(t);
-  await send('old', '我喜欢黑咖啡。', [
+  const { send, corroborate, root, svc, list, user, store, storage } = await setup(t);
+  await corroborate('old', '我喜欢黑咖啡。', '我爱喝黑咖啡。', [
     { title: '黑咖啡偏好', global: true, content: '用户喜欢黑咖啡。' },
   ]);
   const [old] = await list();
@@ -340,15 +366,15 @@ for (const { name, clarification, quoteClarification, third, targets, kept } of 
   test(`forgetting a shared title ${name}`, async (t) => {
     let now = Date.parse(stamp);
     t.mock.method(Date, 'now', () => now);
-    const { send, svc, setReply, list, user, store } = await setup(t);
+    const { send, corroborate, svc, setReply, list, user, store } = await setup(t);
     const preference = { title: 'Weekly report', global: true };
-    await send('pine', 'Pine uses tables.', [preference]);
+    await corroborate('pine', 'Pine uses tables.', 'Use tables for Pine.', [preference]);
     // Let each preference enter the resident index before the request.
     now += 24 * 60 * 60 * 1000;
-    await send('yew', 'Yew uses lists.', [preference]);
+    await corroborate('yew', 'Yew uses lists.', 'Use lists for Yew.', [preference]);
     if (third) {
       now += 24 * 60 * 60 * 1000;
-      await send('cedar', 'Cedar uses charts.', [preference]);
+      await corroborate('cedar', 'Cedar uses charts.', 'Use charts for Cedar.', [preference]);
     }
     const projects = third ? ['Cedar', 'Pine', 'Yew'] : ['Pine', 'Yew'];
     async function assertVisible(expected) {
@@ -434,7 +460,9 @@ async function assertReportRemoval({ send, list, user, store }, target) {
 test('forgetting removes exact matches omitted from the organizer context', async (t) => {
   const f = await setup(t);
   const title = 'Weekly report';
-  await f.send('pine', 'Pine uses tables.', [{ title, global: true }]);
+  await f.corroborate('pine', 'Pine uses tables.', 'Use tables for Pine.', [
+    { title, global: true },
+  ]);
   // The nonresident record and its quoted evidence exceed the 48 KB context budget.
   await f.send('yew', 'Yew uses lists. ' + '项目进展'.repeat(2200), [{ title }]);
   await assertReportRemoval(f, { memory_path: 'M1', global: true });
@@ -446,7 +474,9 @@ test('forgetting removes exact matches omitted from the organizer context', asyn
 
 test('a grounded suggestion alone cannot suppress a visible exact match', async (t) => {
   const f = await setup(t);
-  await f.send('pine', 'Pine uses tables.', [{ title: 'Weekly report', global: true }]);
+  await f.corroborate('pine', 'Pine uses tables.', 'Use tables for Pine.', [
+    { title: 'Weekly report', global: true },
+  ]);
   await f.send('yew', 'Yew uses lists for the weekly report.', [{ title: 'Yew format' }]);
   const weak = (await f.list()).find((m) => m.title === 'Yew format');
   await assertReportRemoval(f, {
@@ -617,12 +647,17 @@ test('natural-language reflection stays inferred and scoped user preferences rem
 });
 
 test('delete requires a matching direct request and removes only the grounded global target', async (t) => {
-  const { send, list, user, svc, indexes } = await setup(t);
-  await send('likes', 'I enjoy playing board games on rainy days.', [
-    { title: '桌游', content: '下雨时喜欢和朋友玩桌游', global: true },
-  ]);
+  const { send, corroborate, list, user, svc, indexes } = await setup(t);
+  await corroborate(
+    'likes',
+    'I enjoy playing board games on rainy days.',
+    'Rainy days are my favorite time for board games.',
+    [{ title: '桌游', content: '下雨时喜欢和朋友玩桌游', global: true }],
+  );
   const [old] = await list();
-  await send('language', '我希望用中文交流。', [{ title: '中文交流', global: true }]);
+  await corroborate('language', '我希望用中文交流。', '请始终用中文。', [
+    { title: '中文交流', global: true },
+  ]);
   const text = 'Please forget board games.';
   const op = {
     type: 'delete',
@@ -656,11 +691,13 @@ test('delete requires a matching direct request and removes only the grounded gl
 test('coalesce global additions across service restarts and honor the background budget', async (t) => {
   let now = Date.parse(stamp);
   t.mock.method(Date, 'now', () => now);
-  const { send, user, indexes, reopen, list } = await setup(t);
-  await send('first', '回答请简洁。', [{ global: true, title: '简洁' }]);
+  const { corroborate, user, indexes, reopen, list } = await setup(t);
+  await corroborate('first', '回答请简洁。', '我喜欢简短回复。', [{ global: true, title: '简洁' }]);
   const original = await user();
-  await send('later', '请先写结论。', [{ global: true, title: '结论' }]);
-  await send('third', '总是用中文回答。', [{ global: true, title: '中文' }]);
+  await corroborate('later', '请先写结论。', '把结论放开头。', [{ global: true, title: '结论' }]);
+  await corroborate('third', '总是用中文回答。', '我习惯中文回复。', [
+    { global: true, title: '中文' },
+  ]);
   assert.equal((await list()).filter((m) => m.review.promoted).length, 1);
   now += 12 * 3600_000 - 1;
   await reopen().flushProfileProjections(ctx);
@@ -681,7 +718,7 @@ test('coalesce global additions across service restarts and honor the background
 });
 
 test('the resident budget keeps whole links, preserves manual text and never rejects overflow', async (t) => {
-  const { send, list, user, root, svc, indexes } = await setup(t);
+  const { corroborate, list, user, root, svc, indexes } = await setup(t);
   const manual = '# 手写内容\n' + '重要说明'.repeat(300) + '\n';
   await writeFile(join(root, 'USER.md'), manual);
   const ops = Array.from({ length: 32 }, (_, i) => ({
@@ -690,7 +727,7 @@ test('the resident budget keeps whole links, preserves manual text and never rej
     description: '回复规则' + i + '，请先写结论'.repeat(21),
     content: '回复规则' + i,
   }));
-  await send('many', '我希望每次先写结论。', ops);
+  await corroborate('many', '我希望每次先写结论。', '请把结论放在前面。', ops);
   const file = await user();
   assert.ok(file.startsWith(manual));
   const managed = file.slice(manual.length).trimEnd();
@@ -712,11 +749,11 @@ test('the resident budget keeps whole links, preserves manual text and never rej
 });
 
 test('failed sorting uses a bounded fallback and consumes the same 12-hour slot', async (t) => {
-  const { send, user, indexes, reopen } = await setup(t, () => {
+  const { corroborate, user, indexes, reopen } = await setup(t, () => {
     throw Error('unavailable');
   });
-  await send('a', '我想先看到结论。', [{ global: true }]);
-  await send('b', '请默认用中文。', [{ global: true }]);
+  await corroborate('a', '我想先看到结论。', '总是结论优先。', [{ global: true }]);
+  await corroborate('b', '请默认用中文。', '用中文回复我。', [{ global: true }]);
   await reopen().flushProfileProjections(ctx);
   assert.equal(indexes.length, 1);
   assert.match(await user(), /先看到结论/);
@@ -726,11 +763,11 @@ test('failed sorting uses a bounded fallback and consumes the same 12-hour slot'
 test('a late organizer result cannot restore an entry removed during sorting', async (t) => {
   const started = Promise.withResolvers();
   const release = Promise.withResolvers();
-  const { send, user, reopen, list } = await setup(t, async () => {
+  const { corroborate, user, reopen, list } = await setup(t, async () => {
     started.resolve();
     await release.promise;
   });
-  const pending = send('stale', '先给结论。', [{ global: true }]);
+  const pending = corroborate('stale', '先给结论。', '开头写结论。', [{ global: true }]);
   await started.promise;
   try {
     const [record] = await list();
@@ -744,8 +781,8 @@ test('a late organizer result cannot restore an entry removed during sorting', a
 });
 
 test('an oversized old managed block is repaired on a sweep without new messages', async (t) => {
-  const { send, root, storage, reopen, user } = await setup(t);
-  await send('legacy', '我偏好简洁。', [{ global: true }]);
+  const { corroborate, root, storage, reopen, user } = await setup(t);
+  await corroborate('legacy', '我偏好简洁。', '回答短一点。', [{ global: true }]);
   const original = await user();
   const oversized = original.replace(
     '<!-- hh-memory:end -->',
@@ -766,8 +803,8 @@ test('an oversized old managed block is repaired on a sweep without new messages
   assert.equal(await user(), original);
 });
 
-test('global observation persists user responsibilities and multi-account disambiguation to USER.md while degrading untrusted events', async (t) => {
-  const { send, list, user } = await setup(t);
+test('global observation persists multi-account disambiguation to USER.md while degrading untrusted events', async (t) => {
+  const { send, corroborate, list, user } = await setup(t);
   const alertResult = await send(
     'monitor-alert',
     '用户 yangfan19@xiaohongshu.net 的 pi runtime 出现 runtime_preparation_failed',
@@ -789,36 +826,35 @@ test('global observation persists user responsibilities and multi-account disamb
   assert.equal(alertDoc.global, undefined);
   assert.equal(alertDoc.confidence, 0.75);
   assert.equal(alertDoc.certainty, 'reported');
-  await send(
+  await corroborate(
     'identity-1',
-    '我关注 hi-harness 仓库的 PR，负责 memory 和 harness-adapter；工作用 jiangshuo@xiaohongshu.com，GitHub 开源用 tangmeng.dev@gmail.com。',
+    '工作用 work@example.com，GitHub 开源用 dev@example.com。',
+    '我的 GitHub 邮箱是 dev@example.com，公司邮件请用 work@example.com。',
     [
       {
         memory_type: 'observation',
         global: true,
-        title: '职责与邮箱映射',
-        description:
-          'hi-harness 职责：memory 与 harness-adapter PR/Issue；工作邮箱 jiangshuo@xiaohongshu.com，GitHub 邮箱 tangmeng.dev@gmail.com',
-        content:
-          '用户在 hi-harness 仓库负责 memory 和 harness-adapter 模块；工作场景使用 jiangshuo@xiaohongshu.com，GitHub 开源场景使用 tangmeng.dev@gmail.com。',
+        title: '邮箱映射',
+        description: '工作邮箱 work@example.com，GitHub 邮箱 dev@example.com',
+        content: '用户工作场景使用 work@example.com，GitHub 开源场景使用 dev@example.com。',
         confidence: 0.92,
       },
     ],
   );
   const docs = await list();
   assert.equal(docs.length, 2);
-  const identityDoc = docs.find((d) => d.title === '职责与邮箱映射');
+  const identityDoc = docs.find((d) => d.title === '邮箱映射');
   assert.equal(identityDoc.type, 'observation');
   assert.equal(identityDoc.global, true);
   assert.equal(identityDoc.confidence, 0.92);
-  assert.match(await user(), /职责与邮箱映射/);
-  assert.match(await user(), /harness-adapter/);
-  assert.match(await user(), /tangmeng\.dev@gmail\.com/);
+  assert.match(await user(), /邮箱映射/);
+  assert.match(await user(), /work@example\.com/);
+  assert.match(await user(), /dev@example\.com/);
 });
 
 test('untrusted events targeting user or promoted memories preserve protected targets, cap confidence, and commit the batch', async (t) => {
-  const { send, list, svc, user } = await setup(t);
-  await send('u1', '我平时从工单逐晚回溯发布日志。', [
+  const { send, corroborate, list, svc, user } = await setup(t);
+  await corroborate('u1', '我平时从工单逐晚回溯发布日志。', '我习惯按工单逐晚查看发布日志。', [
     {
       memory_type: 'user',
       global: true,

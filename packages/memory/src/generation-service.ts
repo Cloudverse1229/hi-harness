@@ -50,6 +50,8 @@ import {
 } from './preference-policy.js';
 import {
   conflictDeletionThreshold,
+  globalPromotionMinConfidence,
+  meetsGlobalPromotionThreshold,
   initialConfidence,
   updateConfidence,
   independentSources,
@@ -2175,6 +2177,7 @@ export function createMemoryService(
         const active = new Set([...next.promotedIds, ...(next.scopedPreferenceIds ?? [])]);
         const automaticMerges = new Set<string>();
         const retiredLinks = new Map<string, string[]>();
+        const visible = new Set(residentIds(base.state));
         let globalChanged = false;
         const retire = (id: string) => {
           const document = all.get(id)!;
@@ -2232,6 +2235,9 @@ export function createMemoryService(
               targetResults: targetDetails,
               deletedIds: removals.map((r) => r.memoryId),
             });
+            if (addition?.global && removals.some(({ memoryId }) => visible.has(memoryId))) {
+              visible.add(addition.memoryId);
+            }
             for (const { memoryId, confidence } of removals) {
               conflictDeletes.set(memoryId, confidence);
               deletedIds.add(memoryId);
@@ -2364,9 +2370,26 @@ export function createMemoryService(
               origin: target?.origin ?? 'memory-compress',
             };
             const wasGlobal = next.promotedIds.includes(newId);
-            if (rule.policy.scope === 'general' || wasGlobal) {
-              if (rule.policy.scope !== 'general')
-                next.promotedIds = next.promotedIds.filter((id) => id !== newId);
+            // Legacy adjudicated preferences also write promotedIds directly.
+            const general = rule.policy.scope === 'general';
+            let promote = false;
+            if (general) {
+              const incoming = memory.confidence ?? initialConfidence(memory);
+              const prior =
+                target && !replace ? (target.confidence ?? initialConfidence(target)) : 0;
+              const fresh = !target || independentSources(target, rule.sources).length > 0;
+              document.confidence = fresh ? prior + incoming * (1 - prior) : prior;
+              promote = fresh
+                ? meetsGlobalPromotionThreshold(document.sources, document.confidence) ||
+                  (wasGlobal && replace && incoming >= globalPromotionMinConfidence)
+                : wasGlobal;
+              if (!promote) {
+                document.preferenceScope = 'situational';
+                delete document.automaticPreference;
+              }
+            }
+            if (promote || wasGlobal) {
+              if (!promote) next.promotedIds = next.promotedIds.filter((id) => id !== newId);
               else if (!wasGlobal) next.promotedIds.push(newId);
               globalChanged = true;
             }
@@ -2378,7 +2401,7 @@ export function createMemoryService(
                 retiredLinks.set(source.sourceId, ids);
               }
             }
-            if (rule.policy.scope !== 'general') {
+            if (!general) {
               next.scopedPreferenceIds = [...new Set([...(next.scopedPreferenceIds ?? []), newId])];
             }
             active.add(newId);
@@ -2417,7 +2440,7 @@ export function createMemoryService(
             (id) => all.get(id),
             batch.batchId,
             operations
-              ? residentIds(base.state).filter((id) => next.promotedIds.includes(id))
+              ? [...visible].filter((id) => next.promotedIds.includes(id))
               : next.promotedIds,
           );
         }
