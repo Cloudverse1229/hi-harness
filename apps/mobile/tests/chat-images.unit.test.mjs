@@ -242,7 +242,7 @@ test('chat renders scoped images in order, loads visible ones and previews cache
   });
 
   const example = `![example](${path})`;
-  for (const [name, open, body, close] of [
+  for (const [name, open, body, close, quote = ''] of [
     [
       'streaming and copying preserve literal Markdown image examples',
       '```',
@@ -258,11 +258,25 @@ test('chat renders scoped images in order, loads visible ones and previews cache
       '   ``` \t',
     ],
     ['a leading tab keeps a top-level fence literal', '~~~', 'before\n\t~~~\nafter', '~~~'],
+    [
+      'a tab after two quote markers keeps the fence and image example in the code',
+      '~~~',
+      'before\n\t~~~\n' + example,
+      '~~~',
+      '> > ',
+    ],
+    [
+      'a space and tab after a single quote prefix close the code before the paragraph',
+      '~~~',
+      'before\n' + example,
+      ' \t~~~',
+      '> ',
+    ],
     ['a trailing tab allows the fence to close', '```', 'line', '```\t'],
   ]) {
     await t.test(name, async () => {
-      const partial = [open + 'text', body].join('\n');
-      const complete = [partial, close, 'After'].join('\n');
+      const partial = [open + 'text', ...body.split('\n')].map((line) => quote + line).join('\n');
+      const complete = [partial, quote + close, quote + 'After'].join('\n');
       globalThis.chatHost.copied.length = 0;
       await stream(partial);
       assert.deepEqual(output, ['Agent', 'text', body]);
@@ -279,6 +293,15 @@ test('chat renders scoped images in order, loads visible ones and previews cache
       assert.deepEqual(globalThis.chatHost.copied, [body, body]);
     });
   }
+
+  await t.test('each quoted fence uses its own column before a lazy continuation', async () => {
+    output.length = 0;
+    globalThis.chatHost.copied.length = 0;
+    await render('> ~~~~text\n>  \t~~~\n  > \t~~~~\n>  \t~~~~\n> After\nTail');
+    assert.deepEqual(output, ['Agent', 'text', ' \t~~~\n\t~~~~', 'After\nTail']);
+    await click('chat.sheet.copyText');
+    assert.deepEqual(globalThis.chatHost.copied, [' \t~~~\n\t~~~~']);
+  });
 
   output.length = 0;
   await render(
