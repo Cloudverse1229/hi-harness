@@ -154,6 +154,7 @@ import {
   writeMemory,
 } from '@hi-harness/context';
 import {
+  createDeviceExecutors,
   startGateway,
   type GatewayHandle,
   type GatewayMemory,
@@ -739,6 +740,12 @@ async function startWithProvider(
   }
   // Keep the authenticated session kind on the request, never in the wire identity.
   const historySession = Symbol('historySession');
+  async function resolveExecutor(
+    { account, device }: Awaited<ReturnType<typeof authenticateAccountDetailed>>,
+    agentId: string,
+  ) {
+    return { context: await agents.resolve(account, agentId), device };
+  }
   const authenticateResolved = async (
     {
       account,
@@ -812,7 +819,15 @@ async function startWithProvider(
   const lookupVersion =
     dependencies.latestPluginVersion ??
     (dependencies.installPluginPackage ? undefined : latestPluginRelease);
+  const deviceExecutors = createDeviceExecutors(async (context) => {
+    const [grants, profiles] = await Promise.all([
+      accounts.listDevices(context),
+      remoteAccessManager?.management.profiles(context),
+    ]);
+    return grants.map((grant) => ({ ...grant, ...profiles?.get(grant.deviceId) }));
+  });
   const plugins = createPluginHost({
+    devices: deviceExecutors.client,
     validateActivation({ id }) {
       if (id === 'hub-connector' || id === 'direct-lan-connector')
         throw new ApplicationError(
@@ -3093,6 +3108,11 @@ async function startWithProvider(
     const voiceCalls = nativeRuntime?.voiceCalls ?? standaloneVoiceCalls!;
     const scheduleService = processing?.scheduler;
     const baseGatewayDeps: import('@hi-harness/gateway').GatewayDependencies = {
+      ...(!dependencies.authenticate && {
+        deviceExecutors,
+        authenticateExecutor: async (token: string, agentId: string) =>
+          resolveExecutor(await authenticateAccountDetailed(token), agentId),
+      }),
       ...(config.gateway.tls ? { iosPush } : {}),
       testDevicePush: iosPush.test,
       ...(dependencies.storageControlToken && storageController
@@ -3322,7 +3342,10 @@ async function startWithProvider(
               ...accounts,
               async revokeDevice(owner, id) {
                 const revoked = await accounts.revokeDevice(owner, id);
-                if (revoked) await iosPush.forgetDevice(id);
+                if (revoked) {
+                  deviceExecutors.revoke(owner.scope, id);
+                  await iosPush.forgetDevice(id);
+                }
                 await remoteAccessManager?.forget(owner, id);
                 return revoked;
               },
@@ -3402,6 +3425,12 @@ async function startWithProvider(
         return {
           ...directDeps,
           iosPush,
+          async authenticateExecutor(token: string, agentId: string) {
+            const session = await (verifiedKeySession
+              ? verifiedKeySession(token)
+              : accounts.authenticateSession(token));
+            return resolveExecutor(await verifyAccountSession(session), agentId);
+          },
           async authenticate(token: string, agentId?: string) {
             const session = await (verifiedKeySession
               ? verifiedKeySession(token)

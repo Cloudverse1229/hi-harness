@@ -48,6 +48,14 @@ export interface DirectAccessGatewayPort {
 }
 
 export interface GatewayDependencies {
+  authenticateExecutor?(
+    token: string,
+    agentId: string,
+  ): Promise<{
+    context: RequestContext;
+    device: DeviceGrantView | null;
+  }>;
+  deviceExecutors?: ReturnType<typeof import('./device-executors.js').createDeviceExecutors>;
   outputs?: import('@hi-harness/contracts').OutputService;
   voiceCalls?: import('@hi-harness/contracts').VoiceCallService;
   attentionReads?: Pick<

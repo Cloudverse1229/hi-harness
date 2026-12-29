@@ -192,6 +192,7 @@ private final class DesktopTitlebarDragView: NSView {
     private let breadcrumbClock = ISO8601DateFormatter()
     private let transport = LocalTransport()
     private lazy var sync = DesktopSync(session: transport.session)
+    private lazy var computerUse = ComputerUseConnection(session: transport.session)
     private lazy var accounts = DesktopAccounts(config: config, transport: transport, requiresLogin: requiresLogin, ownsManagementTarget: { [weak self] target in self?.ownsManagementTarget?(target) == true })
     private lazy var collector = DesktopCollector(config: config, accounts: accounts)
     private let collectNotifications: Bool
@@ -630,9 +631,9 @@ private final class DesktopTitlebarDragView: NSView {
     func notifyLanguageRestartFailed() {
         webView?.evaluateJavaScript("window.dispatchEvent(new Event('hh-language-restart-failed'))", completionHandler: nil)
     }
-    func closeSync() { deviceAccess.lock(); cancelSpeechCapture(); closeDeveloperTools(); stopPresence(); closeImagePreviews(); closeChatPreview(); pets.close(); companion.close(); sync.close(); cancelAssets() }
+    func closeSync() { deviceAccess.lock(); cancelSpeechCapture(); closeDeveloperTools(); stopPresence(); closeImagePreviews(); closeChatPreview(); pets.close(); companion.close(); sync.close(); computerUse.close(); cancelAssets() }
     func stopCollector() async { await collector.stop() }
-    func close() { deviceAccess.lock(); cancelSpeechCapture(); closeDeveloperTools(); stopPresence(); closeImagePreviews(); closeChatPreview(); pets.close(); companion.close(); cancelAssets(); accounts.cancelLogin(); collector.cancel(); sync.close(); window?.close() }
+    func close() { deviceAccess.lock(); cancelSpeechCapture(); closeDeveloperTools(); stopPresence(); closeImagePreviews(); closeChatPreview(); pets.close(); companion.close(); cancelAssets(); accounts.cancelLogin(); collector.cancel(); sync.close(); computerUse.close(); window?.close() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if egoLite.isInstalling {
@@ -644,7 +645,7 @@ private final class DesktopTitlebarDragView: NSView {
         }
         return .terminateNow
     }
-    func applicationWillTerminate(_ notification: Notification) { cancelSpeechCapture(); closeDeveloperTools(); closeChatPreview(); pets.close(); companion.close(); collector.cancel(); sync.close() }
+    func applicationWillTerminate(_ notification: Notification) { cancelSpeechCapture(); closeDeveloperTools(); closeChatPreview(); pets.close(); companion.close(); collector.cancel(); sync.close(); computerUse.close() }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard webView === self.webView else { return }
         resetPage()
@@ -1801,6 +1802,7 @@ private final class DesktopTitlebarDragView: NSView {
         let previous = identity.revision
         let result = try await accounts.perform(input)
         if previous != identity.revision {
+            computerUse.close()
             deviceAccess.lock()
             onDiagnosticSessionChanged?(try? identity.current())
             closeDeveloperTools()
@@ -1817,6 +1819,13 @@ private final class DesktopTitlebarDragView: NSView {
             companion.resetIdentity()
             cancelSpeechCapture()
             pets.identityChanged()
+        }
+        if previous != identity.revision || input["action"] as? String == "session",
+           let selected = try identity.current(), ComputerUseConnection.installed {
+            let revision = identity.revision
+            computerUse.open(service: config.url, token: selected.token, agentId: selected.agentId,
+                             descriptor: selected.local && config.portableCollectorRoot != nil,
+                             isCurrent: { [weak self] in self?.identity.revision == revision })
         }
         if collectNotifications, input["action"] as? String == "session" {
             if onLaunchContentReady == nil { collector.refresh() }

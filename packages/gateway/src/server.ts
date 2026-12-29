@@ -33,6 +33,7 @@ import {
 } from './http.js';
 import { GATEWAY, type GatewayContext, type GatewayRequest } from './nest-context.js';
 import { createHostStorageHandler, hostStoragePath } from './host-storage.js';
+import { deviceListener } from './device-executors.js';
 import { createSyncHandler } from './sync.js';
 import { createApplicationHandler } from './routes.js';
 import type { GatewayServices } from './ports.js';
@@ -272,6 +273,26 @@ async function startListener(
       }
     }
   }
+  // Keep large device responses off the sync socket. The encrypted relay has its own protocol.
+  const executors =
+    dependencies?.deviceExecutors &&
+    (isDirectAccess ||
+      (!options.publicUrl &&
+        (options.host === 'localhost' || options.host === '127.0.0.1' || options.host === '::1')))
+      ? deviceListener(dependencies, { ...options, surface })
+      : undefined;
+  @WebSocketGateway({
+    path: '/v1/devices/executor',
+    maxPayload: 6 * 1024 * 1024,
+    perMessageDeflate: false,
+    verifyClient: (info: { req: IncomingMessage }) =>
+      !info.req.headers.origin && verifyClient(info),
+  })
+  class DeviceExecutorGateway implements OnGatewayConnection {
+    handleConnection(client: WebSocket) {
+      executors?.connect(client);
+    }
+  }
   @WebSocketGateway({
     path: '/v1/sync',
     maxPayload: 16_384,
@@ -305,6 +326,7 @@ async function startListener(
       { provide: GATEWAY, useValue: context },
       AuthGuard,
       ...(sync ? [SyncGateway] : []),
+      ...(executors ? [DeviceExecutorGateway] : []),
       ...(encryptedDirect ? [EncryptedSyncGateway] : []),
     ],
   })
@@ -594,6 +616,7 @@ async function startListener(
         force.unref();
         try {
           for (const socket of encryptedSockets) socket.terminate();
+          await executors?.close();
           await sync?.close();
           await Promise.allSettled([...context.active]);
           await app.close();
