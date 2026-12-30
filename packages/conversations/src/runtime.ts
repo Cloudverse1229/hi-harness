@@ -87,6 +87,7 @@ interface NativeRecord {
   followupDraftIds?: readonly string[];
   backgroundBudgetStage?: ContextPack['backgroundBudgetStage'];
   memoryContext?: MemoryContextWindow;
+  isolatedBackground?: true;
   compactionCount?: number;
 }
 
@@ -354,25 +355,31 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
             input.binding?.bindingId === current.view.sessionId
           ? current.contextSnapshot
           : undefined;
-      const persisted = await options.storage.transaction(context, async (tx) => {
-        const [budget, memory] = await Promise.all([
-          input.background?.sessionPolicy === 'fresh'
-            ? undefined
-            : tx.get<{ stage: NonNullable<ContextPack['backgroundBudgetStage']> }>(
+      const isFreshBackground = input.background?.sessionPolicy === 'fresh';
+      const persisted = isFreshBackground
+        ? { budgetStage: undefined, memoryWindow: undefined }
+        : await options.storage.transaction(context, async (tx) => {
+            const [budget, memory] = await Promise.all([
+              tx.get<{ stage: NonNullable<ContextPack['backgroundBudgetStage']> }>(
                 budgetFeedback,
                 input.conversation.conversationId,
               ),
-          tx.get<MemoryContextWindow>(memoryContextCollection, input.conversation.conversationId),
-        ]);
-        return { budgetStage: budget?.value.stage, memoryWindow: memory?.value };
-      });
-      const previousMemoryContextWindow = steering
-        ? (current.pendingContext?.memory ?? persisted.memoryWindow)
-        : (persisted.memoryWindow ??
-          (current?.principalId === context.principalId &&
-          input.binding?.bindingId === current.view.sessionId
-            ? current.memoryContext
-            : undefined));
+              tx.get<MemoryContextWindow>(
+                memoryContextCollection,
+                input.conversation.conversationId,
+              ),
+            ]);
+            return { budgetStage: budget?.value.stage, memoryWindow: memory?.value };
+          });
+      const previousMemoryContextWindow = isFreshBackground
+        ? undefined
+        : steering
+          ? (current.pendingContext?.memory ?? persisted.memoryWindow)
+          : (persisted.memoryWindow ??
+            (current?.principalId === context.principalId &&
+            input.binding?.bindingId === current.view.sessionId
+              ? current.memoryContext
+              : undefined));
       const previousMemoryContext = previousMemoryContextWindow?.entries.map((entry) => entry.hash);
       const previousBudgetStage = persisted.budgetStage;
       const profileId =
@@ -1036,10 +1043,17 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
         if (event.type === 'context_compacted') {
           ledger.compactionCount = (ledger.compactionCount ?? 0) + 1;
           delete ledger.memoryContext;
-          const storedMemory = await tx.get(memoryContextCollection, detail.run.conversationId);
-          if (storedMemory) await tx.delete(memoryContextCollection, detail.run.conversationId);
+          if (!ledger.isolatedBackground) {
+            const storedMemory = await tx.get(memoryContextCollection, detail.run.conversationId);
+            if (storedMemory) await tx.delete(memoryContextCollection, detail.run.conversationId);
+          }
         }
-        if (event.type === 'terminal' && event.state === 'succeeded' && ledger.memoryContext) {
+        if (
+          event.type === 'terminal' &&
+          event.state === 'succeeded' &&
+          ledger.memoryContext &&
+          !ledger.isolatedBackground
+        ) {
           const storedMemory = await tx.get<MemoryContextWindow>(
             memoryContextCollection,
             detail.run.conversationId,
@@ -1387,11 +1401,12 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
       const continued =
         !!entry && entry.view === session && matchingContinuation(incremental) === entry;
       if (incremental && !continued) throw new ContinuationUnavailable();
-      const memoryWindow = extractMemoryWindow(request.context, continued);
+      const memoryWindow = fresh ? undefined : extractMemoryWindow(request.context, continued);
       const ledger: NativeRecord = {
         principalId: context.principalId,
         ...(request.context.artifactRoot && { artifactRoot: request.context.artifactRoot }),
         requestHash: hash(request),
+        ...(fresh ? { isolatedBackground: true as const } : {}),
         ...(!fresh && request.context.backgroundBudgetStage
           ? { backgroundBudgetStage: request.context.backgroundBudgetStage }
           : {}),
@@ -1800,6 +1815,12 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
       ...(options.preparationTimeoutMs === undefined
         ? {}
         : { preparationTimeoutMs: options.preparationTimeoutMs }),
+      ...(options.maxWakeContinueAttempts === undefined
+        ? {}
+        : { maxWakeContinueAttempts: options.maxWakeContinueAttempts }),
+      ...(options.maxAutomationHops === undefined
+        ? {}
+        : { maxAutomationHops: options.maxAutomationHops }),
       onPreparationAborted: async (context, conversationId) => {
         const current = live.get(identity(context, conversationId));
         if (current?.principalId !== context.principalId) return;
@@ -1903,25 +1924,40 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
     if (!conversation) return null;
     const details = (state.runtimeRuns ?? []).filter((d) => d.run.conversationId === id);
     const turns = state.turns.filter((t) => t.conversationId === id);
-    const pausedTurn = turns.find(
-      (turn) => turn.state === 'queued' && isBackgroundPauseReason(turn.reason),
-    );
+    const mainTurns = turns.filter((t) => !t.isolatedBackground);
+    const isPausedTurn = (turn: (typeof turns)[number]) =>
+      turn.state === 'queued' && isBackgroundPauseReason(turn.reason);
+    const pausedTurn = mainTurns.find(isPausedTurn) ?? turns.find(isPausedTurn);
     const pauseReason = pausedTurn?.reason;
     const backgroundPause =
       pausedTurn?.backgroundPause ??
       (isBackgroundPauseReason(pauseReason) ? { reason: pauseReason } : undefined);
-    const lastExecuted = turns.filter((turn) => turn.state !== 'queued').at(-1);
-    const unconfirmed =
-      lastExecuted?.state === 'failed' &&
-      (lastExecuted.reason === unconfirmedExecution ||
-        details.some(
-          ({ run }) => run.runId === lastExecuted.runId && run.status === 'unknown_outcome',
-        ));
-    const latest =
-      turns.find((t) => !['queued', 'succeeded', 'failed', 'cancelled'].includes(t.state)) ??
-      (unconfirmed ? lastExecuted : undefined) ??
-      turns.find((t) => t.state === 'queued') ??
-      lastExecuted;
+    const isActiveTurn = (turn: (typeof turns)[number]) =>
+      !['queued', 'succeeded', 'failed', 'cancelled'].includes(turn.state);
+    const isUnconfirmedTurn = (turn: (typeof turns)[number] | undefined) =>
+      Boolean(
+        turn?.state === 'failed' &&
+          (turn.reason === unconfirmedExecution ||
+            details.some(
+              ({ run }) => run.runId === turn.runId && run.status === 'unknown_outcome',
+            )),
+      );
+    const latestExecutedTurn = (candidates: typeof turns) =>
+      candidates.filter((turn) => turn.state !== 'queued').at(-1);
+    const lastMainExecuted = latestExecutedTurn(mainTurns);
+    const mainPriority =
+      mainTurns.find(isActiveTurn) ??
+      (isUnconfirmedTurn(lastMainExecuted) ? lastMainExecuted : undefined) ??
+      mainTurns.find((t) => t.state === 'queued');
+    const isolateFreshProjection = (conversation.purpose ?? 'main') === 'main';
+    const lastAllExecuted = isolateFreshProjection ? lastMainExecuted : latestExecutedTurn(turns);
+    const latest = isolateFreshProjection
+      ? (mainPriority ?? lastMainExecuted)
+      : (mainPriority ??
+        turns.find(isActiveTurn) ??
+        (isUnconfirmedTurn(lastAllExecuted) ? lastAllExecuted : undefined) ??
+        turns.find((t) => t.state === 'queued') ??
+        lastAllExecuted);
     const sessions = await sessionHistory(context, id);
     const session = sessions.at(-1);
     const profileId =
@@ -2726,7 +2762,7 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
     if (sameSelection || selectedProfile.deferSessionCreation)
       return (await snapshot(context, id))!;
     const state = await conversations.runtimeState(context, id);
-    if (!state.turns.length) {
+    if (!state.turns.some((turn) => !turn.isolatedBackground)) {
       const conversation = state.conversations[0]!;
       try {
         // Session initialization only needs runtime settings (model, permission, system prompt,
@@ -3489,7 +3525,9 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
       conversations.getRecordedRun(context, conversationId, runId),
     async interrupt(context, id) {
       const { turns } = await conversations.runtimeState(context, id);
-      for (const turn of turns) await conversations.cancelTurn(context, id, turn.turnId);
+      const mainTurns = turns.filter((turn) => !turn.isolatedBackground);
+      const targets = mainTurns.length ? mainTurns : turns;
+      for (const turn of targets) await conversations.cancelTurn(context, id, turn.turnId);
     },
     async reconcile(context, id) {
       await conversations.reconcileTurn(context, id);
@@ -3514,19 +3552,28 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
     },
     async respondApproval(context, id, approvalId, decision, expectedRunId) {
       const { turns } = await conversations.runtimeState(context, id);
-      let turn = turns.find((item) => item.state === 'awaiting_approval');
+      const candidates =
+        expectedRunId !== undefined
+          ? turns.filter((item) => item.runId === expectedRunId)
+          : [
+              ...turns.filter((item) => !item.isolatedBackground),
+              ...turns.filter((item) => item.isolatedBackground),
+            ];
+      let turn = candidates.find((item) => item.state === 'awaiting_approval');
       // Narrow race-window fix: if a live run has already entered awaiting_approval before the turn
       // projection catches up, verify persisted run status instead of rejecting with conflict.
       // Intentionally kept standalone without runtime/session prewarm lifecycle changes.
       if (!turn?.runId) {
-        const active = turns.find(
-          (item) => item.runId && (item.state === 'starting' || item.state === 'running'),
-        );
-        if (active?.runId) {
+        for (const active of candidates) {
+          if (!active.runId || (active.state !== 'starting' && active.state !== 'running'))
+            continue;
           const found = await options.storage.transaction(context, (tx) =>
             readRun(tx, context, active.runId!),
           );
-          if (found?.detail.run.status === 'awaiting_approval') turn = active;
+          if (found?.detail.run.status === 'awaiting_approval') {
+            turn = active;
+            break;
+          }
         }
       }
       // Native request IDs can be reused by a subsequent run.

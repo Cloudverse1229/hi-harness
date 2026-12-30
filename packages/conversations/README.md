@@ -209,3 +209,5 @@ Event receiver 使用 eventDeliveryAdmission 只读判断目标是否空闲或�
 `wake: next` 的 held 状态通知不会自动启动 Run，也不能追加到运行中的用户 Run；后续请求仍可读取已保存状态作为历史上下文。真正需要执行的后台事件使用 `wake: now`，独立调度并接受后台预算检查。
 
 预算提醒的最近已接纳阶段持久化到会话作用域，跨Run/重启保留。初次输入以 started（或无 started 的成功终态）为依据，追加以 accepted 回执为依据；拒绝或未知回执不推进状态，用户输入不覆盖后台状态。恢复输入被接纳后记为 abundant，后续不重复解除提醒。
+
+`sessionPolicy: 'fresh'` 的隔离后台任务在独立原生 Session 车道运行，不持有主绑定会话车道，在途期间不阻塞同一会话后续的人工或主会话输入（`reuse` 后台任务仍与主会话串行）。`runtime_wake_interrupted` 自动续跑按中断链限制最多重试 `maxWakeContinueAttempts` 次（默认 `3` 次）；无人工介入的跨会话 `session`（`goals_advance` / `goals_notify`）及 `subagent:` 自动 `wake: 'now'` 唤醒链追踪持久跳数 `automationDepth`，超出 `maxAutomationHops`（默认 `6` 跳）时自动降级为 `held`（`wake: 'next'`），由下一次人工或计划轮次读取，阻断死循环乒乓且不丢消息。

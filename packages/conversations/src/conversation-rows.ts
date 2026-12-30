@@ -38,6 +38,7 @@ export type Delivery = {
     wake: 'now' | 'next';
     clientMessageId: string;
     trigger?: RunTrigger;
+    automationDepth?: number;
   };
 };
 export interface ActiveSteering {
@@ -69,6 +70,8 @@ export interface Work {
   background?: BackgroundRunPolicy;
   /** Isolated background receipts must not replace the conversation's live binding. */
   executionBinding?: ConversationBinding;
+  /** Consecutive automated wake-now hop depth without human intervention. */
+  automationDepth?: number;
   /** The dispatch may have taken effect. Never replay its trigger in a new request. */
   outcomeUnconfirmed?: true;
   /** Pre-merge native dispatch has no rehydratable process handle. Never re-submit it. */

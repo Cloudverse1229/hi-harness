@@ -245,5 +245,7 @@ export interface RuntimeConversationOptions {
   ): Promise<import('@hi-harness/contracts').RuntimeModelSelection | undefined>;
   pollIntervalMs?: number;
   preparationTimeoutMs?: number;
+  maxWakeContinueAttempts?: number;
+  maxAutomationHops?: number;
   onPreparationAborted?(context: RequestContext, conversationId: string): void | Promise<void>;
 }

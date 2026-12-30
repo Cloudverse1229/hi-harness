@@ -50,6 +50,7 @@ import type {
 import type {
   ConditionalExternalMessageOptions,
   ConversationService,
+  ConversationTurnView,
   DeliverMessageInput,
   DeliveryReceipt,
   ExternalMessageInput,
@@ -222,6 +223,9 @@ async function copyForkTranscript(
     await state.insert('conversation-messages', conversationMessageKey(conversationId, seq), copy);
   }
 }
+function isIsolatedFreshWork(work?: Pick<Work, 'background'> | null) {
+  return work?.background?.sessionPolicy === 'fresh';
+}
 function dispatchCandidates(unfinished: Work[]) {
   const head = unfinished.find((item) => item.phase !== 'queued') ?? unfinished[0];
   const preferred =
@@ -270,10 +274,18 @@ function submittedAttachments(message: MessageView) {
   const body = message.displayText ?? message.text;
   return body.includes('/.hh-attachments/') ? extractAttachmentLinks(body).attachments : [];
 }
-async function selectDispatchWork(state: ConversationRows, conversationId: string) {
-  const { head, preferred } = dispatchCandidates(
-    await state.work({ conversationId, unfinished: true }),
+async function selectDispatchWork(
+  state: ConversationRows,
+  conversationId: string,
+  laneKind: 'main' | 'fresh' = 'main',
+) {
+  const laneWork = (await state.work({ conversationId, unfinished: true })).filter(
+    (w) => isIsolatedFreshWork(w) === (laneKind === 'fresh'),
   );
+  if (laneKind === 'fresh') {
+    return dispatchWork(laneWork.find((item) => item.phase !== 'queued') ?? laneWork[0]);
+  }
+  const { head, preferred } = dispatchCandidates(laneWork);
   if (
     preferred.length &&
     ((await requireConversation(state, conversationId)).purpose ?? 'main') === 'main'
@@ -449,9 +461,12 @@ export function createManagedConversationService(
     {
       revision: number;
       conversations: string[];
+      freshConversations: string[];
       expires: Record<string, number>;
     }
   >();
+  const maxWakeContinueAttempts = Math.max(0, Math.floor(deps.maxWakeContinueAttempts ?? 3));
+  const maxAutomationHops = Math.max(1, Math.floor(deps.maxAutomationHops ?? 6));
   const retention = Math.max(10, deps.changeRetention ?? 1000);
   let closed = false;
   const titleShutdown = new AbortController();
@@ -665,6 +680,7 @@ export function createManagedConversationService(
     background?: BackgroundRunPolicy,
     pause?: BackgroundPause,
     dispatchPermission?: import('@hi-harness/contracts').RuntimePermission | null,
+    automationDepth?: number,
   ) {
     const view: TurnView = {
       turnId: randomUUID(),
@@ -682,6 +698,7 @@ export function createManagedConversationService(
       clientMessageId: input.clientMessageId,
       ...(input.trigger ? { trigger: structuredClone(input.trigger) } : {}),
       ...(background ? { background: structuredClone(background) } : {}),
+      ...(automationDepth !== undefined ? { automationDepth } : {}),
       phase: 'queued',
       cancelRequested: false,
       receipts: {},
@@ -777,7 +794,8 @@ export function createManagedConversationService(
       const revision = await state.flush();
       if (pending.get(scope)?.revision === revision)
         return { result, sidechatTitle: state.sidechatTitle };
-      const heads = new Map<string, Work>();
+      const mainHeads = new Map<string, Work>();
+      const freshHeads = new Map<string, Work>();
       const expires: Record<string, number> = {};
       const queue =
         !writable && !recoveredSteerPending && initialQueue
@@ -788,8 +806,10 @@ export function createManagedConversationService(
         const id = work.view.conversationId;
         if (work.phase === 'queued' && work.background?.latestStartAt !== undefined)
           expires[id] = Math.min(expires[id] ?? Infinity, work.background.latestStartAt);
-        const head = heads.get(id);
-        if (!head || (head.phase === 'queued' && work.phase !== 'queued')) heads.set(id, work);
+        const targetHeads = isIsolatedFreshWork(work) ? freshHeads : mainHeads;
+        const head = targetHeads.get(id);
+        if (!head || (head.phase === 'queued' && work.phase !== 'queued'))
+          targetHeads.set(id, work);
       }
       return {
         result,
@@ -798,7 +818,10 @@ export function createManagedConversationService(
         queue: {
           revision,
           expires,
-          conversations: [...heads].filter(([, w]) => w.phase !== 'blocked').map(([id]) => id),
+          conversations: [...mainHeads].filter(([, w]) => w.phase !== 'blocked').map(([id]) => id),
+          freshConversations: [...freshHeads]
+            .filter(([, w]) => w.phase !== 'blocked')
+            .map(([id]) => id),
         },
       };
     });
@@ -843,12 +866,33 @@ export function createManagedConversationService(
     });
   }
 
-  function markSending(context: RequestContext, requestKey: string, attemptId: string) {
+  function markSending(
+    context: RequestContext,
+    conversationId: string,
+    requestKey: string,
+    attemptId: string,
+  ) {
     return transaction(context, async (state) => {
       const steering = await state.get('conversation-steering', requestKey);
       if (steering?.phase !== 'pending') return false;
       steering.phase = 'sending';
       steering.attemptId = attemptId;
+      if (steering.runId) {
+        const [steeredWork] = await state.work({ runIds: [steering.runId], limit: 1 });
+        if (steeredWork) {
+          const delivery = await state.get('conversation-deliveries', requestKey);
+          const msg = await state.message(conversationId, steering.messageId);
+          if (delivery?.steer?.automationDepth !== undefined) {
+            steeredWork.automationDepth = Math.max(
+              steeredWork.automationDepth ?? 0,
+              delivery.steer.automationDepth,
+            );
+          } else if (msg && msg.role === 'user' && !msg.origin) {
+            // Keep zero explicit: an automation-started run otherwise defaults to depth 1.
+            steeredWork.automationDepth = 0;
+          }
+        }
+      }
       return true;
     });
   }
@@ -962,10 +1006,25 @@ export function createManagedConversationService(
             ...(delivery.steer.trigger ? { trigger: delivery.steer.trigger } : {}),
           },
           message,
+          undefined,
+          undefined,
+          undefined,
+          delivery.steer.automationDepth,
         );
       }
     } else {
       message.steering.receipt = receipt;
+      const [steeredWork] = await state.work({ runIds: [input.runId], limit: 1 });
+      if (steeredWork) {
+        if (delivery?.steer?.automationDepth !== undefined) {
+          steeredWork.automationDepth = Math.max(
+            steeredWork.automationDepth ?? 0,
+            delivery.steer.automationDepth,
+          );
+        } else if (message.role === 'user' && !message.origin) {
+          steeredWork.automationDepth = 0;
+        }
+      }
     }
     await change(state, { type: 'message.updated', message: structuredClone(message) });
     return { shouldWake, message };
@@ -1146,13 +1205,16 @@ export function createManagedConversationService(
             limit: 1,
           })
         ).length > 0;
-      const continuedRunId =
+      const wakeMatch =
         work.trigger?.kind === 'platform' &&
         work.trigger.sourceId === 'hh.wake-continue' &&
         trigger.origin === 'platform' &&
-        trigger.sourceRef?.startsWith('wake-continue:')
-          ? trigger.sourceRef.slice('wake-continue:'.length)
-          : undefined;
+        trigger.sourceRef
+          ? /^wake-continue:([^:]+)(?::(\d+))?$/.exec(trigger.sourceRef)
+          : null;
+      const continuedRunId = wakeMatch?.[1];
+      const previousWakeAttempts = continuedRunId ? Number(wakeMatch?.[2] ?? '1') : 0;
+      const nextWakeAttempt = previousWakeAttempts + 1;
       const human = (!work.trigger || work.trigger.kind === 'human') && humanMessage(trigger);
       const outputAttempted = result.detail?.events.some(
         (event) => event.type === 'tool_started' && event.name === 'request_output',
@@ -1174,6 +1236,7 @@ export function createManagedConversationService(
       if (
         restartInterrupted ||
         (wakeInterrupted &&
+          nextWakeAttempt <= maxWakeContinueAttempts &&
           !work.cancelRequested &&
           !work.background &&
           (continuedRunId || human) &&
@@ -1181,7 +1244,11 @@ export function createManagedConversationService(
             await state.work({ conversationId: conversation.conversationId, unfinished: true })
           ).some((item) => item.view.turnId !== turnId && !item.background))
       ) {
-        const sourceRef = 'wake-continue:' + result.runId;
+        const rootRunId = continuedRunId ?? result.runId;
+        const sourceRef =
+          restartInterrupted || nextWakeAttempt <= 1
+            ? 'wake-continue:' + rootRunId
+            : `wake-continue:${rootRunId}:${nextWakeAttempt}`;
         const message = await append(state, {
           conversationId: conversation.conversationId,
           role: 'system',
@@ -1214,6 +1281,7 @@ export function createManagedConversationService(
           undefined,
           undefined,
           work.dispatchPermission,
+          work.automationDepth,
         );
       }
       if (restartInterrupted || result.state === 'unknown_outcome') return;
@@ -1352,21 +1420,31 @@ export function createManagedConversationService(
         }
     });
   }
-  async function advance(context: RequestContext, conversationId: string) {
+  async function advance(
+    context: RequestContext,
+    conversationId: string,
+    laneKind: 'main' | 'fresh' = 'main',
+  ) {
     const expiry = pending.get(key(context))?.expires[conversationId];
     if (expiry !== undefined && Date.now() >= expiry) await expireQueued(context, conversationId);
-    let next = await read(context, (state) => selectDispatchWork(state, conversationId));
+    let next = await read(context, (state) => selectDispatchWork(state, conversationId, laneKind));
     if (!next || next.phase === 'blocked') return;
     if (next.phase === 'queued' && backgroundTrigger(next.trigger) && deps.canStartBackground) {
       // User work must remain runnable even if the budget store is unavailable. Submitted
       // work is selected ahead of this branch and is never bypassed or interrupted.
-      const user = await read(context, async (state) =>
-        dispatchWork(
-          (await state.work({ conversationId, unfinished: true })).find(
-            (item) => item.phase === 'queued' && !backgroundTrigger(item.trigger),
-          ),
-        ),
-      );
+      const user =
+        laneKind === 'main'
+          ? await read(context, async (state) =>
+              dispatchWork(
+                (await state.work({ conversationId, unfinished: true })).find(
+                  (item) =>
+                    !isIsolatedFreshWork(item) &&
+                    item.phase === 'queued' &&
+                    !backgroundTrigger(item.trigger),
+                ),
+              ),
+            )
+          : null;
       if (user) next = user;
       else {
         const pause = await checkBackgroundPause(next.origin);
@@ -1415,6 +1493,7 @@ export function createManagedConversationService(
           // Only undispatched automatic turns can be passed by human conversation.
           next = await read(context, async (state) => {
             for (const item of await state.work({ conversationId, unfinished: true })) {
+              if (isIsolatedFreshWork(item) !== (laneKind === 'fresh')) continue;
               if (
                 item.phase === 'queued' &&
                 item.trigger &&
@@ -1660,7 +1739,16 @@ export function createManagedConversationService(
                   deps.canContinue?.(work.origin, conversation, binding);
                 const historyWork = work.background
                   ? []
-                  : await state.work({ conversationId, historyExceptionsAfter: work.view.turnId });
+                  : [
+                      ...(await state.work({
+                        conversationId,
+                        historyExceptionsAfter: work.view.turnId,
+                      })),
+                      ...(await state.work({ conversationId, unfinished: true })).filter(
+                        (item) =>
+                          isIsolatedFreshWork(item) && item.view.turnId !== work.view.turnId,
+                      ),
+                    ];
                 const unconfirmedRuns = new Set(
                   historyWork
                     .filter((item) => item.outcomeUnconfirmed)
@@ -2075,9 +2163,19 @@ export function createManagedConversationService(
         .filter(([, at]) => Date.now() >= at)
         .map(([id]) => id);
       for (const conversationId of new Set([...(queued?.conversations ?? []), ...due])) {
-        const lane = key(context) + ':' + conversationId;
+        const lane = key(context) + ':' + conversationId + ':main';
         if (lanes.has(lane) || closed || stopping) continue;
-        const task = advance(context, conversationId)
+        const task = advance(context, conversationId, 'main')
+          .catch((error: unknown) =>
+            deps.onError?.(error, context, conversationId, 'conversation.schedule'),
+          )
+          .finally(() => lanes.delete(lane));
+        lanes.set(lane, task);
+      }
+      for (const conversationId of new Set([...(queued?.freshConversations ?? []), ...due])) {
+        const lane = key(context) + ':' + conversationId + ':fresh';
+        if (lanes.has(lane) || closed || stopping) continue;
+        const task = advance(context, conversationId, 'fresh')
           .catch((error: unknown) =>
             deps.onError?.(error, context, conversationId, 'conversation.schedule'),
           )
@@ -2906,7 +3004,9 @@ export function createManagedConversationService(
             return { status: 'accepted' as const };
           }
         }
-        const work = await state.work({ conversationId, unfinished: true, limit: 2 });
+        const work = (await state.work({ conversationId, unfinished: true }))
+          .filter((item) => !isIsolatedFreshWork(item))
+          .slice(0, 2);
         if (work.some((item) => item.phase === 'queued')) return { status: 'deferred' as const };
         const active = work[0];
         if (!active) return { status: 'ready' as const, runId: null };
@@ -3061,9 +3161,10 @@ export function createManagedConversationService(
             'conflict',
             'Message key belongs to an existing steering delivery',
           );
-        const work = (
+        const mainUnfinished = (
           await state.work({ conversationId: input.conversationId, unfinished: true })
-        ).find((w) => w.phase !== 'queued');
+        ).filter((w) => !isIsolatedFreshWork(w));
+        const work = mainUnfinished.find((w) => w.phase !== 'queued');
         const owner =
           work?.origin ??
           (await state.work({ conversationId: input.conversationId, limit: 1 }))[0]?.origin ??
@@ -3075,11 +3176,7 @@ export function createManagedConversationService(
         if (input.eventAdmission) {
           if (input.trigger?.kind !== 'event')
             throw new ApplicationError('invalid_request', 'Event admission requires event trigger');
-          const unfinished = await state.work({
-            conversationId: input.conversationId,
-            unfinished: true,
-            limit: 2,
-          });
+          const unfinished = mainUnfinished.slice(0, 2);
           const eligible =
             !unfinished.some((item) => item.phase === 'queued') &&
             (work
@@ -3092,7 +3189,66 @@ export function createManagedConversationService(
               : input.eventAdmission.runId === null);
           if (!eligible) throw new ApplicationError('conflict', 'event_target_busy');
         }
+        let nextAutomationDepth: number | undefined;
+        if (input.wake === 'now') {
+          if (input.trigger?.kind === 'session') {
+            const callerWork = input.trigger.runId
+              ? (await state.work({ runIds: [input.trigger.runId], limit: 1 }))[0]
+              : (
+                  await state.work({
+                    conversationId: input.trigger.conversationId,
+                    latest: true,
+                    limit: 8,
+                  })
+                ).find((item) => !isIsolatedFreshWork(item));
+            const callerDepth = !callerWork
+              ? 0
+              : (callerWork.automationDepth ??
+                (!callerWork.trigger || callerWork.trigger.kind === 'human' ? 0 : 1));
+            nextAutomationDepth = callerDepth + 1;
+          } else if (input.sourceRef?.startsWith('subagent:')) {
+            let baseDepth = 0;
+            if (input.parentRunId) {
+              const [parentWork] = await state.work({ runIds: [input.parentRunId], limit: 1 });
+              baseDepth = !parentWork ? 0 : (parentWork.automationDepth ?? 0);
+            } else {
+              const latestWork = (
+                await state.work({
+                  conversationId: input.conversationId,
+                  latest: true,
+                  limit: 8,
+                })
+              ).find((item) => !isIsolatedFreshWork(item));
+              if (
+                latestWork &&
+                (latestWork.automationDepth !== undefined ||
+                  (latestWork.trigger && latestWork.trigger.kind !== 'human'))
+              ) {
+                const triggerMessage = await state.message(
+                  input.conversationId,
+                  latestWork.view.messageId,
+                );
+                // Without parentRunId, only an unexecuted queued subagent turn can be a parallel
+                // sibling from the same parent turn; once dispatched, it may have spawned this child.
+                const siblingSubagent =
+                  latestWork.phase === 'queued' &&
+                  triggerMessage?.sourceRef?.startsWith('subagent:');
+                baseDepth = siblingSubagent
+                  ? Math.max(0, (latestWork.automationDepth ?? 1) - 1)
+                  : (latestWork.automationDepth ?? 0);
+              }
+            }
+            nextAutomationDepth = baseDepth + 1;
+          }
+        }
+        const circuitBroken =
+          !input.sidechatDispatch &&
+          input.wake === 'now' &&
+          nextAutomationDepth !== undefined &&
+          nextAutomationDepth > maxAutomationHops;
+        const effectiveWake = circuitBroken ? 'next' : input.wake;
         const runId =
+          !circuitBroken &&
           input.steer !== false &&
           backgroundAllowed &&
           (!backgroundTrigger(input.trigger) || backgroundTrigger(work?.trigger)) &&
@@ -3122,7 +3278,7 @@ export function createManagedConversationService(
           ...(runId ? { steering: { runId, receipt: { status: 'unknown' as const } } } : {}),
         });
         if (input.sidechatResult) await receiveSidechatResult(state, input.sidechatResult, message);
-        const status = runId ? 'steering' : input.wake === 'now' ? 'queued' : 'held';
+        const status = runId ? 'steering' : effectiveWake === 'now' ? 'queued' : 'held';
         await state.insert('conversation-deliveries', requestKey, {
           fingerprint,
           origin: structuredClone(context),
@@ -3131,16 +3287,28 @@ export function createManagedConversationService(
           ...(runId
             ? {
                 steer: {
-                  wake: input.wake,
+                  wake: effectiveWake,
                   clientMessageId: input.clientMessageId,
                   ...(input.trigger ? { trigger: structuredClone(input.trigger) } : {}),
+                  ...(nextAutomationDepth !== undefined
+                    ? { automationDepth: nextAutomationDepth }
+                    : {}),
                 },
               }
             : {}),
         });
         const turn =
           status === 'queued'
-            ? await enqueue(state, context, input, message, undefined, pause, dispatchPermission)
+            ? await enqueue(
+                state,
+                context,
+                input,
+                message,
+                undefined,
+                pause,
+                dispatchPermission,
+                nextAutomationDepth,
+              )
             : undefined;
         if (input.sidechatDispatch && turn)
           await state.insert(sidechatHandoffCollection, input.conversationId, {
@@ -3218,7 +3386,8 @@ export function createManagedConversationService(
               )
                 throw new ApplicationError('conflict', 'Context owner mismatch');
               stage = 'persisting steering attempt';
-              if (!(await markSending(context, requestKey, attemptId))) return;
+              if (!(await markSending(context, input.conversationId, requestKey, attemptId)))
+                return;
               dispatched = true;
               stage = '调用执行控制';
               receipt = await execution.steer(
@@ -3374,7 +3543,9 @@ export function createManagedConversationService(
               ? { windowMessageIds: visible }
               : {}),
         });
-        const turns = work.map((w) => w.view);
+        const turns: ConversationTurnView[] = work.map((w) =>
+          isIsolatedFreshWork(w) ? { ...w.view, isolatedBackground: true as const } : w.view,
+        );
         const included =
           hasEarlier || historical ? turns.flatMap((t) => (t.runId ? [t.runId] : [])) : undefined;
         const runtimeRuns =
@@ -3454,12 +3625,20 @@ export function createManagedConversationService(
     activeTurns: (context, conversationId) =>
       read(context, async (state) => ({
         cursor: cursor(state),
-        turns: (await state.work({ conversationId, nonterminal: true })).map((w) => w.view),
+        turns: (await state.work({ conversationId, nonterminal: true })).map(
+          (w): ConversationTurnView =>
+            isIsolatedFreshWork(w) ? { ...w.view, isolatedBackground: true as const } : w.view,
+        ),
       })),
     runtimeState: (context, conversationId, options) =>
       read(context, async (state) => {
         const scope = conversationId ? { conversationId } : {};
-        const turns = (await state.work({ ...scope, nonterminal: true })).map((w) => w.view);
+        const turns: ConversationTurnView[] = (
+          await state.work({ ...scope, nonterminal: true })
+        ).map((w) =>
+          isIsolatedFreshWork(w) ? { ...w.view, isolatedBackground: true as const } : w.view,
+        );
+        const mainActive = turns.some((t) => !t.isolatedBackground);
         const view = conversationId
           ? await state.get('conversation-views', conversationId)
           : undefined;
@@ -3468,7 +3647,7 @@ export function createManagedConversationService(
           conversations: await Promise.all(views.map((v) => withRuntimeSelection(state, v))),
           turns,
           messages:
-            conversationId && options?.messageLimitIfIdle && !turns.length
+            conversationId && options?.messageLimitIfIdle && !mainActive
               ? await state.messages({ ...scope, latest: true, limit: options.messageLimitIfIdle })
               : [],
         };
@@ -3584,12 +3763,12 @@ export function createManagedConversationService(
         let work: Work | undefined;
         if (turnId === undefined) {
           await requireConversation(state, conversationId);
-          [work] = await state.work({
+          const candidates = await state.work({
             conversationId,
             unresolvedOutcome: true,
             latest: true,
-            limit: 1,
           });
+          work = candidates.find((item) => !isIsolatedFreshWork(item)) ?? candidates[0];
           if (!work) throw new ApplicationError('conflict', 'No unknown execution');
         } else {
           work = await state.get('conversation-work', turnId);
@@ -3833,7 +4012,9 @@ export function createManagedConversationService(
           if (!deps.execution?.steer) {
             receipt = { status: 'not_supported', disposition: 'next-turn' };
           } else {
-            if (!(await markSending(context, admitted.requestKey, attemptId))) {
+            if (
+              !(await markSending(context, input.conversationId, admitted.requestKey, attemptId))
+            ) {
               return (await read(context, (state) =>
                 state.message(input.conversationId, admitted.message.messageId),
               ))!;

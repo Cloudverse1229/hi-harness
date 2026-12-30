@@ -192,6 +192,8 @@ export interface ConversationDependencies {
   runtimeProfileId: string;
   pollIntervalMs?: number;
   preparationTimeoutMs?: number;
+  maxWakeContinueAttempts?: number;
+  maxAutomationHops?: number;
   changeRetention?: number;
   /** Revalidates the persisted command principal/delegation before dispatch. */
   authorizeDispatch(context: RequestContext): Promise<void>;
