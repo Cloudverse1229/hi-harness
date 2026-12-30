@@ -580,12 +580,14 @@ export function RunModal({
   }, [settings]);
   const inputs = run.messages.filter((m) => m.role === 'user');
   const count = (value: number) => value.toLocaleString(desktopLanguage());
+  const firstReply = run.firstReplyAt ? duration(run.startedAt, run.firstReplyAt) : '';
   const content = (
     <>
       <header className="run-modal-head">
         {!settings && <h2 data-ui-tooltip={title}>{title}</h2>}
         <RunStatusChip tone={st.tone} label={t(st.text)} />
         <div className="run-modal-actions">
+          {firstReply && <small>{t('desktop.chat.firstReply', { duration: firstReply })}</small>}
           <small>{duration(run.startedAt, run.endedAt)}</small>
           {!settings && (
             <IconButton label={t('desktop.chat.close')} icon="close" onClick={onClose} />
