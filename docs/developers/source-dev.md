@@ -126,6 +126,8 @@ Open a goal with unread messages. Check that the goal row and the **Conversation
 
 In a side chat, delay the send request and switch to another chat. The pending message should appear only in the original chat when you return. After confirmation, check that the message appears once and the sending indicator clears. Repeat with a failed request and check that the original chat shows the error.
 
+In a desktop chat, send a multiline message. Press ↑ in the empty composer to restore the last user message as editable text with the cursor at the end. Try both a whole-message quote and a text selection. Verify that ↑ restores the original quote alongside the text without resending the message or reattaching files. Switch chats and check that ↑ only recalls text from the current chat. It should leave an existing draft alone.
+
 ### Desktop pet
 
 On a fresh public install, **Settings → Pets** should list only hi. Import another pet and select it. In the session list, hover over the Main Chat portrait and click it. The portrait stays still while the floating pet and the chat header can animate.

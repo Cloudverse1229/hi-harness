@@ -32,6 +32,7 @@ import {
 } from '@hi-harness/contracts/plugin';
 import type { PluginUiView, ChatExtensionLabel, GoalSummary } from '@hi-harness/contracts';
 import type { ComponentProps } from 'react';
+import { flushSync } from 'react-dom';
 import { desktopLanguage, t } from '../../i18n/locale.js';
 import { LoadingLabel, LoadingSpinner } from '../../ui/loading.js';
 import { GoalRunEntry } from '../goals/goal-run-entry.js';
@@ -116,6 +117,7 @@ import { ChatMessages, type ChatMessagesHandle } from './chat-messages.js';
 import {
   assistantRepliesByRun,
   chatNavigationTurns,
+  previousComposerInput,
   retainOpeningPage,
   type SeenMessage,
   chatTimeline,
@@ -4189,12 +4191,30 @@ export function ChatView({
                 }}
                 onKeyDown={(e) => {
                   if (sessionRefs.keyDown(e)) return;
+                  const plainKey = !e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey;
+                  if (
+                    plainKey &&
+                    e.key === 'ArrowUp' &&
+                    composer === emptyComposerDraft &&
+                    !quote
+                  ) {
+                    const previous = previousComposerInput(displayMessages);
+                    if (!previous) return;
+                    e.preventDefault();
+                    flushSync(() => {
+                      setDraft(previous.text);
+                      setQuote(previous.quote);
+                    });
+                    const end = previous.text.length;
+                    composerInput.current?.setSelectionRange(end, end);
+                    return;
+                  }
                   if (quote && draft === '' && (e.key === 'Backspace' || e.key === 'Delete')) {
                     e.preventDefault();
                     removeQuote();
                     return;
                   }
-                  if (e.key === 'Enter' && !e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey) {
+                  if (plainKey && e.key === 'Enter') {
                     e.preventDefault();
                     void send();
                   }
