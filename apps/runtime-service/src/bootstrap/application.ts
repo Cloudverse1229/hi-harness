@@ -53,6 +53,7 @@ import {
 import {
   previousRecallText,
   transformConversationPrompt,
+  type LocalMemoryRecall,
   type ResidentMemorySnapshot,
 } from './conversations/conversation-prompts.js';
 import {
@@ -170,7 +171,6 @@ import {
   type BackgroundAdmission,
   type HarnessInstallationStatus,
   type DataScope,
-  type PromptMemoryRecall,
   type RequestContext,
   type AccountRequestContext,
   type AccountView,
@@ -1107,7 +1107,7 @@ async function startWithProvider(
         input: ConversationCompileInput,
         eventQuery?: string,
       ) => Promise<
-        { recall: PromptMemoryRecall; residentMemory?: ResidentMemorySnapshot } | undefined
+        { recall: LocalMemoryRecall; residentMemory?: ResidentMemorySnapshot } | undefined
       >)
     | undefined;
   let scopedPreferenceRules:
@@ -2734,6 +2734,21 @@ async function startWithProvider(
             source: 'pa',
             partial: result.partial,
             ...(reason ? { reason } : {}),
+            async activeRevisions(ids) {
+              // A Wiki edit can precede publication to the search index.
+              const generated = items.filter(
+                (item) => ids.includes(item.memoryId) && item.memoryId.startsWith('generated:'),
+              );
+              const visible =
+                projection && generated.length
+                  ? await projection.filterForConversation(context, generated, input.conversation)
+                  : generated;
+              const allowed = ids.filter(
+                (id) =>
+                  !id.startsWith('generated:') || visible.some((item) => item.memoryId === id),
+              );
+              return memoryStorage.memory.activeRevisions(context.scope, allowed);
+            },
             items: items.map((item) => {
               const occurredAt = item.source.factOccurredAt ?? item.source.occurredAt;
               return {

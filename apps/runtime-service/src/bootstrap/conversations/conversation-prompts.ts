@@ -46,6 +46,10 @@ function withCurrentTime(
 }
 
 /** Apply outer-conversation recall after event material has been resolved. */
+export interface LocalMemoryRecall extends PromptMemoryRecall {
+  activeRevisions?: (ids: readonly string[]) => Promise<ReadonlyMap<string, number>>;
+}
+
 export interface ResidentMemorySnapshot {
   ids: readonly string[];
   managedBlock: string;
@@ -103,7 +107,7 @@ export async function transformConversationPrompt(
   pack: ContextPack,
   memory: {
     followup?: { query: string; reminder: string } | undefined;
-    local?: PromptMemoryRecall | Promise<PromptMemoryRecall | undefined> | undefined;
+    local?: LocalMemoryRecall | Promise<LocalMemoryRecall | undefined> | undefined;
     residentMemory?:
       | ResidentMemorySnapshot
       | Promise<ResidentMemorySnapshot | undefined>
@@ -167,6 +171,7 @@ export async function transformConversationPrompt(
                 ),
             }
           : {}),
+        ...(local?.activeRevisions ? { activeRevisions: local.activeRevisions } : {}),
         useLocalRrfFallback: !!local,
       }),
     );
