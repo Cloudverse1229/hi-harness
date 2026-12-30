@@ -1,3 +1,4 @@
+import { isolateAgyHome } from './antigravity-home.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -318,7 +319,12 @@ test('Gemini and Antigravity recover from corrupt keys and refresh custom CLI co
     assert.equal(rejected.body.status, 'failed');
     assert.equal(rejected.body.setup.savedCredentialUnreadable, true);
     assert.ok((await readFile(file, 'utf8')) === damaged);
+    const cache = join(home, '.gemini', 'antigravity-cli', 'cache');
+    await mkdir(cache, { recursive: true });
+    const override = join(cache, 'acp-auth-state.json');
+    const contents = JSON.stringify({ methodId: 'gemini-api-key' });
     for (const key of [undefined, 'first', 'second', undefined]) {
+      await writeFile(override, contents);
       const result = await request(
         admin.token,
         changePath,
@@ -326,6 +332,9 @@ test('Gemini and Antigravity recover from corrupt keys and refresh custom CLI co
       );
       assert.equal(result.body.status, 'completed');
       assert.ok(!result.body.setup.savedCredentialUnreadable);
+      if (!key && kind === 'antigravity')
+        await assert.rejects(readFile(override), { code: 'ENOENT' });
+      else assert.equal(await readFile(override, 'utf8'), contents);
       await check(key ? ['gemini-catalog-' + key] : []);
     }
   }
@@ -543,6 +552,7 @@ test('custom authentication authorizes scoped connect independently of host mana
 });
 
 test('signed-in employee keeps account scope; only an owned desktop can use its device credential for installation', async (t) => {
+  await isolateAgyHome(t);
   const device = localAccount('local-user', true);
   let employee;
   let pluginInstalls = 0;
@@ -691,6 +701,25 @@ test('signed-in employee keeps account scope; only an owned desktop can use its 
 });
 
 test('the desktop proxy supports Antigravity setup and WorkBuddy and Claude Code installation and recheck', async (t) => {
+  const home = await isolateAgyHome(t);
+  const cli = join(home, 'fake.cjs');
+  const link =
+    'https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=fixture';
+  await writeFile(
+    cli,
+    `
+ const fs=require('node:fs');
+ if(process.argv[2]==='login'){
+ if(fs.existsSync('signed-in'))console.log('private account');
+ else {console.error('not signed in');process.exitCode=1;}
+ }else if(process.argv.slice(2).join(' ')==='acp --login'){
+ console.log('${link}');
+ if(fs.readFileSync(0,'utf8')==='4/example\\n')fs.writeFileSync('signed-in','yes');
+ else process.exitCode=1;
+ }else process.exitCode=1;
+ `,
+  );
+  let available = false;
   const admin = localAccount('operator', true);
   const member = localAccount('member');
   let antigravityInstalled = false;
@@ -717,7 +746,9 @@ test('the desktop proxy supports Antigravity setup and WorkBuddy and Claude Code
     discover: async (kind) => {
       if (kind === 'codex') return { command: '/test/codex', args: [], version: '1.0.0' };
       if (kind === 'antigravity' && antigravityInstalled)
-        return { command: '/test/agy', args: [], version: '1.5.26' };
+        return available
+          ? { command: process.execPath, args: [cli], version: '1.5.31' }
+          : { command: '/test/agy', args: [], version: '1.5.26' };
       if (kind === 'claude-code' && claudeInstalled) return claudeEntry;
       if (kind === 'workbuddy' && workBuddyInstalled) return workBuddyEntry;
       if (kind === 'qwen-code' && qwenInstalled) return qwenEntry;
@@ -821,7 +852,44 @@ test('the desktop proxy supports Antigravity setup and WorkBuddy and Claude Code
   assert.equal((await client.startWorkBuddyLogin()).status, 'failed');
   assert.equal(setup.kind, 'antigravity');
   assert.equal(setup.installed, true);
+  assert.equal(
+    (await request(member.token, '/antigravity/configure', { action: 'start' })).status,
+    403,
+  );
+  assert.equal(
+    (await request(admin.token, '/antigravity/configure', { action: 'start', clear: true })).status,
+    400,
+  );
+  assert.equal((await client.antigravityLogin({ action: 'check' })).phase, 'unverified');
+  assert.equal((await client.antigravityLogin({ action: 'start' })).phase, 'unverified');
+  for (const action of ['complete', 'cancel', 'status']) {
+    const body = {
+      action,
+      flowId: '00000000-0000-4000-8000-000000000000',
+      ...(action === 'complete' ? { answer: 'mock' } : {}),
+    };
+    assert.equal((await request(member.token, '/antigravity/configure', body)).status, 403);
+    assert.equal((await client.antigravityLogin(body)).phase, 'failed');
+  }
+  available = true;
+  const cache = join(home, '.gemini', 'antigravity-cli', 'cache');
+  await mkdir(cache, { recursive: true });
+  const override = join(cache, 'acp-auth-state.json');
+  const key = JSON.stringify({ methodId: 'gemini-api-key' });
+  await writeFile(override, key);
+  const waiting = await client.antigravityLogin({ action: 'start' });
+  assert.deepEqual(waiting, { phase: 'waiting', url: link, flowId: waiting.flowId });
+  const complete = { action: 'complete', flowId: waiting.flowId, answer: '4/example' };
+  assert.equal((await request(member.token, '/antigravity/configure', complete)).status, 403);
+  assert.deepEqual(await client.antigravityLogin(complete), { phase: 'signedIn' });
+  await assert.rejects(readFile(override), { code: 'ENOENT' });
+  await writeFile(override, key);
+  process.env.GEMINI_API_KEY = 'fixture';
+  assert.deepEqual(await client.antigravityLogin({ action: 'start' }), { phase: 'signedIn' });
+  assert.equal(await readFile(override, 'utf8'), key);
+  delete process.env.GEMINI_API_KEY;
   const cleared = await client.configureGemini({ clear: true }, 'antigravity');
+  await assert.rejects(readFile(override), { code: 'ENOENT' });
   assert.equal(cleared.status, 'completed');
   assert.equal(cleared.setup.kind, 'antigravity');
   for (const body of [{ apiKey: ' ' }, { apiKey: 'sample', clear: true }, { apiKey: 'bad\nkey' }]) {

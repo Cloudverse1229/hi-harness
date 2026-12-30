@@ -126,6 +126,7 @@ const sources = [
   'apps/desktop/native/DesktopPets.swift',
   'apps/desktop/native/PetAppLink.swift',
   'apps/desktop/native/DesktopIdentity.swift',
+  'apps/desktop/native/DesktopGateways.swift',
   'apps/desktop/native/DesktopAccounts.swift',
   'apps/desktop/native/DesktopSync.swift',
   'apps/desktop/native/DesktopLocation.swift',

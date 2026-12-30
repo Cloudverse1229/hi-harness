@@ -1,3 +1,4 @@
+import { remoteGateway } from '../../host/gateway-state.js';
 import { Button } from '@heroui/react/button';
 import { Card } from '@heroui/react/card';
 import { Disclosure } from '@heroui/react/disclosure';
@@ -16,6 +17,7 @@ import {
   windowsCodexBridge,
 } from '../../host/desktop-bridge.js';
 import { CodexAccount } from './codex-account.js';
+import { CodexRemoteAccount } from './codex-remote-account.js';
 import { OpenCodeLogin } from './opencode-login.js';
 import { WorkBuddySetup } from './workbuddy-setup.js';
 import { DshSetupCard } from './dsh-setup-card.js';
@@ -88,6 +90,7 @@ const descriptions = {
 } as const;
 export type CodexCliStatus = {
   accountManageable?: boolean;
+  browserAuthSupported?: boolean;
   preferLocalAccount?: boolean;
   localAccountKey?: string;
   accountChangePending?: boolean;
@@ -265,8 +268,8 @@ export function HarnessSettingsPanel({
   const bridge = useRef(desktopBridge()).current;
   const windows = Boolean(windowsHost());
   const hasWindowsCodex = windows && window.__hhWindowsCodex === true;
-  const canBrowseCodex = hasWindowsCodex && installedWindows();
-  const codexBridge = useRef(desktopCodexBridge()).current;
+  const canBrowseCodex = !remoteGateway() && hasWindowsCodex && installedWindows();
+  const codexBridge = useRef(remoteGateway() ? undefined : desktopCodexBridge()).current;
   const platformName = windows
     ? 'Windows'
     : (
@@ -503,7 +506,7 @@ export function HarnessSettingsPanel({
   ]);
 
   useEffect(() => {
-    if (!bridge) return;
+    if (!bridge || remoteGateway()) return;
     let active = true;
     void refreshSettingsRead(cache.installed, () =>
       bridge.postMessage({ method: 'installedStatus', identity: desktopIdentity() }),
@@ -824,10 +827,10 @@ export function HarnessSettingsPanel({
       if ((result || activate) && !connected) throw new Error('harness_start_failed');
       report(
         'success',
-        (kind === 'opencode' && !connected) ||
+        kind === 'antigravity' ||
+          (kind === 'opencode' && !connected) ||
           ((kind === 'dsh' ||
             kind === 'workbuddy' ||
-            kind === 'antigravity' ||
             kind === 'gemini' ||
             kind === 'qwen-code' ||
             kind === 'trae' ||
@@ -1002,7 +1005,11 @@ export function HarnessSettingsPanel({
             ) : checking ? (
               <LoadingLabel>{t('settings.harnessSettings.loading')}</LoadingLabel>
             ) : ready ? (
-              t('settings.harnessSettings.available')
+              t(
+                isAntigravity
+                  ? 'settings.harnessSettings.cliAvailable'
+                  : 'settings.harnessSettings.available',
+              )
             ) : recovering ? (
               t('settings.harnessSettings.preparing')
             ) : installed === false ? (
@@ -1226,7 +1233,7 @@ export function HarnessSettingsPanel({
                           <h2>{harnessLabels[kind]}</h2>
                           {!job && !progress && (
                             <span className={'settings-list-status' + (selectable ? ' ready' : '')}>
-                              {ready && (isGemini || isAntigravity)
+                              {ready && isGemini
                                 ? t('settings.harnessSettings.runtimeConnected')
                                 : statusText}
                               {openCodeVersion && ' · ' + openCodeVersion}
@@ -1353,6 +1360,24 @@ export function HarnessSettingsPanel({
                                   checking={readingCodex}
                                   refresh={recheckCodex}
                                   manualRestart={hasWindowsCodex && !codex.canApplyCodex}
+                                />
+                              )}
+                            {codex?.browserAuthSupported &&
+                              codex.cliAvailability === 'available' &&
+                              !(
+                                codexBridge &&
+                                (hasWindowsCodex || settingsAvailable) &&
+                                codex.accountManageable
+                              ) && (
+                                <CodexRemoteAccount
+                                  status={codex}
+                                  busy={codexBusy || selectionLocked}
+                                  checking={readingCodex}
+                                  refresh={() => {
+                                    recheckCodex();
+                                    onModelsChanged();
+                                    onProfilesChanged?.();
+                                  }}
                                 />
                               )}
                             {catalog}

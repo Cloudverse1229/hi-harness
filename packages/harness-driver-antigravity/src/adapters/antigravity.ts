@@ -62,6 +62,10 @@ export class AntigravityDriver extends AcpSessionDriver {
   protected override readonly modelStartupDiagnostic = missingPlanModel;
   protected override readonly terminalFailure = networkFailure;
 
+  protected override isExpectedAuthDiscoveryError(error: AcpRpcError): boolean {
+    return error.code === -32000 && error.message.trim() === 'Authentication required';
+  }
+
   protected override isStaleModelError(error: unknown, requested: string): boolean {
     return error instanceof AcpRpcError && isStaleModelError(error.message, requested);
   }

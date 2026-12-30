@@ -1180,7 +1180,8 @@ async function verify() {
     assert(ready.checked && row().dataset.state === 'ready', 'Lost the selected profile');
     return;
   }
-  if (mode === 'antigravity') return verifyAntigravity(screen, waitFor, changeLanguage);
+  if (mode === 'antigravity')
+    return verifyAntigravity(screen, waitFor, changeLanguage, scanRequests);
   if (screen === 'opencode-chat') return verifyOpenCodeModelPicker(waitFor, changeLanguage);
   if (screen === 'references') return verifyDshReferences(waitFor, changeLanguage, mode);
   await waitFor(() =>

@@ -1176,7 +1176,11 @@ export class DeviceOnboardingController {
 
 function assertLoopbackSurface(gateway: GatewayContext, request: GatewayRequest) {
   if (gateway.draining) throw new ApplicationError('unavailable', 'Gateway is draining');
-  if (gateway.surface === 'direct_access' || !gateway.isLocalRequest(request)) {
+  if (gateway.surface === 'direct_access') {
+    throw new ApplicationError('not_found', 'Route not found');
+  }
+  const remoteAdminAllowed = gateway.exposure === 'lan' || gateway.exposure === 'trusted-proxy';
+  if (!gateway.isLocalRequest(request) && !remoteAdminAllowed) {
     throw new ApplicationError('not_found', 'Route not found');
   }
   const deps = gateway.dependencies;
@@ -1407,6 +1411,9 @@ export class DeviceManagementController {
   async listDevices(@Req() request: GatewayRequest) {
     const deps = assertLoopbackSurface(this.gateway, request);
     await rejectDeviceSession(deps, request);
+    if (!this.gateway.isLocalRequest(request)) {
+      await assertHostCredential(deps, request, true);
+    }
     if (!deps.accounts)
       throw new ApplicationError('not_implemented', 'Device management is not configured');
     const grants = await deps.accounts.listDevices(request.context);

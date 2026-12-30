@@ -1,3 +1,4 @@
+import { codexAccountEntry, type CodexCommand } from './codex-entry.js';
 import { z } from 'zod';
 import { checkPluginRuntimeApi } from '@hi-harness/plugin-sdk';
 import { readLocalCodexLogin } from '@hi-harness/credentials';
@@ -355,7 +356,7 @@ const curlDownload = [
 async function downloadArchive(progress: InstallProgress, url: string, archive: string) {
   progress.phase('downloading', 'package');
   const child = spawn(
-    systemTool('curl'),
+    await systemTool('curl'),
     [...curlDownload, '--max-time', '600', '--output', archive, '--dump-header', '-', url],
     {
       env: installEnvironment(dirname(archive)),
@@ -393,7 +394,7 @@ const bootstrapNpm = createNpmBootstrap(
   'BBZoU926FCypj4b7V7ElinxsWcy4Kss88UG3ejFYmKyq7Uc5XnT34Me2nEhgCOaL5qY4HvGu5aI92C4OYd7NaA==',
   async (scratch, report) => {
     const task = exec(
-      systemTool('curl'),
+      await systemTool('curl'),
       [...curlDownload, '--max-time', '60', 'https://registry.npmjs.org/npm/-/npm-11.9.0.tgz'],
       {
         encoding: 'buffer',
@@ -562,7 +563,7 @@ async function installPackage(
     const archive = join(scratch, 'kimi-code.tar.gz');
     await downloadArchive(progress, release.url, archive);
     progress.phase('installing', 'extracting');
-    await exec(systemTool('tar'), ['-xzf', archive, '-C', stage, release.binary], {
+    await exec(await systemTool('tar'), ['-xzf', archive, '-C', stage, release.binary], {
       env: installEnvironment(scratch),
       windowsHide: true,
     });
@@ -589,7 +590,7 @@ async function installPackage(
       'sha256',
     );
     progress.phase('installing', 'extracting');
-    await exec(systemTool('tar'), ['-xf', archive, '-C', stage], {
+    await exec(await systemTool('tar'), ['-xf', archive, '-C', stage], {
       env: installEnvironment(scratch),
       windowsHide: true,
     });
@@ -603,7 +604,7 @@ async function installPackage(
     await fetchArchive(progress, release.url, payload, release.sha512, 'sha512', 'hex');
     if (!windows) {
       progress.phase('installing', 'extracting');
-      await exec(systemTool('tar'), ['-xf', payload, '-C', stage, 'antigravity'], {
+      await exec(await systemTool('tar'), ['-xf', payload, '-C', stage, 'antigravity'], {
         env: installEnvironment(scratch),
       });
     }
@@ -629,7 +630,7 @@ async function installPackage(
     if (windows) await prepareFilePath(executable);
     const destination = windows ? dirname(executable) : stage;
     progress.phase('installing', 'extracting');
-    await exec(systemTool('tar'), ['-xf', archive, '-C', destination], {
+    await exec(await systemTool('tar'), ['-xf', archive, '-C', destination], {
       env: installEnvironment(scratch),
       windowsHide: true,
     });
@@ -1485,7 +1486,7 @@ export function createHarnessInstallations(
     const results = await Promise.allSettled(
       entries.map(async (entry) => {
         const version = await probe('codex', entry);
-        return typeof version === 'string' ? { command: entry.command, version } : undefined;
+        return typeof version === 'string' ? { ...entry, version } : undefined;
       }),
     );
     const failure = results.find((result) => result.status === 'rejected');
@@ -1495,14 +1496,23 @@ export function createHarnessInstallations(
     );
   }
   return {
-    async codexStatus(selectedOnly = false): Promise<CodexInstallationStatus> {
+    async codexStatus(
+      selectedOnly = false,
+      profileHome?: string,
+      cli?: CodexCommand,
+    ): Promise<CodexInstallationStatus> {
       const abort = new AbortController();
-      const allTask = selectedOnly
-        ? discover('codex', true).then((entry) => (entry ? [entry] : []))
-        : codexCandidates();
-      const releaseTask = selectedOnly
-        ? Promise.resolve(undefined)
-        : releaseForStatus(directory, abort.signal);
+      const allTask = cli
+        ? codexAccountEntry(cli, () => discover('codex')).then((entry) =>
+            entry ? [{ ...entry, version: entry.version ?? null }] : [],
+          )
+        : selectedOnly
+          ? discover('codex', true).then((entry) => (entry ? [entry] : []))
+          : codexCandidates();
+      const releaseTask =
+        selectedOnly || (cli?.command && cli.command !== 'codex')
+          ? Promise.resolve(undefined)
+          : releaseForStatus(directory, abort.signal);
       const policyTask = distributionPolicy(resources);
       void allTask.catch(() => abort.abort());
       void releaseTask.catch(() => abort.abort());
@@ -1521,7 +1531,7 @@ export function createHarnessInstallations(
       const selected = selectedHarnesses().includes('codex') ? all[0] : undefined;
       const local = login.isolatedCodexHome ? await readLocalCodexLogin() : undefined;
       const loginStatus =
-        login.reuseLocalCodexLogin && login.isolatedCodexHome
+        !profileHome && login.reuseLocalCodexLogin && login.isolatedCodexHome
           ? local &&
             (!login.localCodexAccountKey || login.localCodexAccountKey === local.accountKey)
             ? 'localChatgpt'
@@ -1529,7 +1539,10 @@ export function createHarnessInstallations(
           : selected
             ? await codexLoginStatus(
                 selected.command,
-                login.isolatedCodexHome ? join(directory, 'codex-home') : undefined,
+                profileHome ??
+                  (login.isolatedCodexHome ? join(directory, 'codex-home') : undefined),
+                selected.args,
+                cli?.cwd,
               )
             : 'unknown';
       return {
@@ -1548,7 +1561,7 @@ export function createHarnessInstallations(
         latestVersionIsCached: release?.latestVersionIsCached ?? false,
         canRepair: supported && !selected,
         canUpdate:
-          !!selected &&
+          !!selected?.version &&
           !!release?.release &&
           needsUpdate(selected.version, release.release.version),
         helperFailures: [],
@@ -1614,6 +1627,11 @@ export function createHarnessInstallations(
       return entries;
     },
     discover,
+    codexHome() {
+      return login.isolatedCodexHome
+        ? join(directory, 'codex-home')
+        : process.env.CODEX_HOME?.trim() || undefined;
+    },
     // Source pickers only need a candidate. Probing a CLI stays on the execution path.
     async hasEntry(kind: InstallKind) {
       for await (const _ of installedEntries(kind)) return true;

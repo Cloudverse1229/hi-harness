@@ -1,3 +1,4 @@
+import { runCodexAccountCommand } from './codex-entry.js';
 import type { CodexLoginStatus } from '@hi-harness/contracts';
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -36,8 +37,15 @@ const packageTarget =
       ? '-unknown-linux-musl'
       : '-apple-darwin');
 const artifact = 'codex-package-' + packageTarget + '.tar.gz';
-export const systemTool = (name: 'curl' | 'tar') =>
-  windows ? join(process.env.SystemRoot!, 'System32', name + '.exe') : '/usr/bin/' + name;
+export async function systemTool(name: 'curl' | 'tar') {
+  if (windows) return join(process.env.SystemRoot!, 'System32', name + '.exe');
+  for (const dir of (process.env.PATH ?? '').split(':')) {
+    if (!isAbsolute(dir)) continue;
+    const target = join(dir, name);
+    if (await isLocalExecutableFile(target)) return target;
+  }
+  return '/usr/bin/' + name;
+}
 const helpers = ['codex-code-mode-host'];
 export const supported =
   ['darwin', 'linux', 'win32'].includes(process.platform) &&
@@ -585,7 +593,7 @@ async function transferArchive(
   // The Runtime owns the archive writer. An orphaned curl cannot keep writing after it exits.
   try {
     const child = spawn(
-      systemTool('curl'),
+      await systemTool('curl'),
       [
         '--disable',
         '--fail',
@@ -661,7 +669,7 @@ async function installRelease(
         if ((await hashLocalFile(archive, 'sha256', 'hex')) !== release.sha256)
           throw new CodexReleaseInstallError('desktop_codex_update_integrity');
         onProgress?.({ phase: 'installing' });
-        await exec(systemTool('tar'), ['-xzf', archive, '-C', stage], {
+        await exec(await systemTool('tar'), ['-xzf', archive, '-C', stage], {
           env: installEnvironment(scratch),
           timeout: windows ? 120_000 : 30_000,
           windowsHide: true,
@@ -772,7 +780,7 @@ export async function distributionCodex(
           .parse(
             JSON.parse(
               (
-                await exec(systemTool('tar'), ['-xOf', archive, 'codex-package.json'], {
+                await exec(await systemTool('tar'), ['-xOf', archive, 'codex-package.json'], {
                   env: installEnvironment(scratch),
                   timeout: 30_000,
                   windowsHide: true,
@@ -826,33 +834,25 @@ export async function codexLoginStatus(
   path: string,
   home?: string,
   commandArgs: string[] = [],
+  cwd?: string,
 ): Promise<CodexLoginStatus> {
   if (!isAbsolute(path)) return 'unknown';
-  return new Promise((resolve) => {
-    execFile(
-      path,
-      [...commandArgs, 'login', 'status'],
-      {
-        windowsHide: true,
-        env: { ...process.env, ...(home ? { CODEX_HOME: home } : {}) },
-        timeout: probeTimeout,
-        maxBuffer: 32_768,
-      },
-      (error, stdout, stderr) => {
-        // 只返回识别到的状态，原始输出可能包含部分密钥。
-        const lines = (stdout + '\n' + stderr).split(/\r?\n/).map((line) => line.trim());
-        if (error) {
-          resolve(error.code === 1 && lines.includes('Not logged in') ? 'signedOut' : 'unknown');
-          return;
-        }
-        for (const [message, method] of loginMethods) {
-          if (lines.includes(message)) return resolve(method);
-        }
-        const apiKey = lines.some((line) =>
-          /^(?:API key configured|Logged in using an API key)(?: - |$)/i.test(line),
-        );
-        resolve(apiKey ? 'apiKey' : 'unknown');
-      },
-    );
-  });
+  const { code, stdout, stderr } = await runCodexAccountCommand(
+    path,
+    [...commandArgs, 'login', 'status'],
+    { ...process.env, ...(home ? { CODEX_HOME: home } : {}) },
+    cwd,
+    probeTimeout,
+  );
+  // Only return recognized states. Raw output may contain partial secrets.
+  const lines = (stdout + '\n' + stderr).split(/\r?\n/).map((line) => line.trim());
+  if (code !== 0) return code === 1 && lines.includes('Not logged in') ? 'signedOut' : 'unknown';
+  for (const [message, method] of loginMethods) {
+    if (lines.includes(message)) return method;
+  }
+  return lines.some((line) =>
+    /^(?:API key configured|Logged in using an API key)(?: - |$)/i.test(line),
+  )
+    ? 'apiKey'
+    : 'unknown';
 }

@@ -2645,9 +2645,14 @@ export function createRuntimeConversationService(options: RuntimeConversationOpt
     }
     if (previous.purpose === 'history') return (await snapshot(context, id))!;
     if (previous.purpose !== 'goal') reportRuntimeSelection(context, profileId);
-    // A local account can open Main before an API is saved. Starting Codex or Pi
+    // A profile can be selected before sign-in. Starting a native session
     // without a model fails the session, so wait until one is selected.
-    if ((selectedProfile.kind === 'pi' || selectedProfile.kind === 'codex') && !effectiveModel)
+    if (
+      (selectedProfile.kind === 'pi' ||
+        selectedProfile.kind === 'codex' ||
+        selectedProfile.kind === 'antigravity') &&
+      !effectiveModel
+    )
       return (await snapshot(context, id))!;
     await conversations.resume(context);
     const selected = await conversations.get(context, id);

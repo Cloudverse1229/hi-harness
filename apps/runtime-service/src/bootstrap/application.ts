@@ -19,6 +19,7 @@ import {
 import { runPluginCommandFromChat } from '../plugins/install-command.js';
 import { createWorkBuddySetupManager } from '../install/workbuddy-setup.js';
 import { createDshSetupManager } from '../install/dsh-setup.js';
+import { createCodexRemoteLogin } from '../install/codex-remote-login.js';
 import { createGeminiSetupManager } from '../install/gemini-setup.js';
 import { createKimiSetupManager } from '../install/kimi-setup.js';
 import { builtInIdeas } from '../plugins/ideas.js';
@@ -334,6 +335,17 @@ export async function startRuntimeService(
   config: RuntimeServiceConfig,
   dependencies: RuntimeServiceDependencies = {},
 ): Promise<RuntimeServiceHandle> {
+  const exposed = config.gateway.exposure === 'lan' || config.gateway.exposure === 'trusted-proxy';
+  if (
+    exposed &&
+    (dependencies.authenticate ||
+      config.ingestionConfigPath ||
+      !config.accounts.length ||
+      config.accounts.some(({ token }) => !/^[-A-Za-z0-9._~+/=]{32,}$/.test(token)))
+  )
+    throw new Error(
+      'Exposed Gateway requires explicit account tokens of at least 32 characters and standalone mode',
+    );
   const installed = dependencies.installedPlugins ?? (await installedPlugins(config.pluginCatalog));
   if (!dependencies.installedPlugins) startupPhase(dependencies, 'plugin_catalog');
   dependencies = { ...dependencies, installedPlugins: installed };
@@ -1356,6 +1368,7 @@ async function startWithProvider(
           voiceCallSecrets,
           transformPrompt: (context, prompt) => plugins.transformPrompt(context, prompt),
           sharedProfiles: true,
+          remoteGateway: !privateGatewayLocal,
           ...(dependencies.harnessInstallations
             ? { harnessInstallations: dependencies.harnessInstallations }
             : {}),
@@ -2930,6 +2943,7 @@ async function startWithProvider(
           await nativeRuntime?.runtimes.invalidateManagedCredentials('kimi');
         },
       });
+    const localRuntimeMode = privateGatewayLocal;
     const dshSetup =
       installs &&
       createDshSetupManager({
@@ -2940,26 +2954,79 @@ async function startWithProvider(
       installs &&
       createGeminiSetupManager({
         kind,
+        ...(kind === 'antigravity' ? { antigravityHome: homedir() } : {}),
         directory: config.storage.dataRoot,
         discover: (target) => installs.discover(target),
-        localRuntime: localGatewayHost,
+        localRuntime: localRuntimeMode,
         invalidate: async () => {
           await nativeRuntime?.runtimes.invalidateManagedCredentials(kind);
         },
       });
     const keySetups = { gemini: googleSetup('gemini'), antigravity: googleSetup('antigravity') };
+    const codexTarget = async (context: RequestContext, profileId?: string) => {
+      if (profileId && !nativeRuntime)
+        throw new ApplicationError('forbidden', 'No visible Codex profile');
+      return (
+        (await nativeRuntime?.codexTarget(context, profileId)) ?? {
+          profileId: 'codex',
+          readOnly: false,
+          borrowedStatus: undefined,
+          cli: {},
+          home: installs?.codexHome(),
+        }
+      );
+    };
+    const remoteLogin = localRuntimeMode
+      ? undefined
+      : installs &&
+        createCodexRemoteLogin({
+          discover: () => installs.discover('codex'),
+          invalidate: async () => {
+            await nativeRuntime?.runtimes.invalidateManagedCredentials('codex');
+          },
+        });
     const harnessInstallations: import('@hi-harness/gateway').GatewayServices['harnessInstallations'] =
       installs && {
         canManage: canManageInstallations,
         progress: installs.progress,
         cancelInstall: installs.cancelInstall,
-        async codexStatus(context, selectedOnly) {
-          const status = await installs.codexStatus(selectedOnly);
-          const active = nativeRuntime?.runtimes.defaultEntryPath(context, 'codex');
-          return active && active !== status.runningPath
-            ? { ...status, pendingPath: status.runningPath, runningPath: active }
-            : status;
+        async codexStatus(context, selectedOnly, profileId) {
+          const target = localRuntimeMode ? undefined : await codexTarget(context, profileId);
+          const status = await installs.codexStatus(selectedOnly, target?.home, target?.cli);
+          const active = !target && nativeRuntime?.runtimes.defaultEntryPath(context, 'codex');
+          const resolved =
+            active && active !== status.runningPath
+              ? { ...status, pendingPath: status.runningPath, runningPath: active }
+              : status;
+          return {
+            ...resolved,
+            loginStatus: target?.borrowedStatus ?? resolved.loginStatus,
+            browserAuthSupported: Boolean(remoteLogin && !target?.readOnly),
+          };
         },
+        ...(remoteLogin
+          ? {
+              async codexOAuth(
+                input: import('@hi-harness/contracts').CodexOAuthRequest,
+                owner: string,
+                context: RequestContext,
+                profileId?: string,
+              ) {
+                // Cancellation releases an existing process; never resolve a newly selected home.
+                if (input.action === 'cancel') return remoteLogin.oauth(input, owner);
+                const target = await codexTarget(context, profileId);
+                if (target.readOnly)
+                  throw new ApplicationError('forbidden', 'Codex uses host login');
+                return remoteLogin.oauth(input, owner, target.home, target.profileId, target.cli);
+              },
+              async logoutCodex(context: RequestContext, profileId?: string) {
+                const target = await codexTarget(context, profileId);
+                if (target.readOnly)
+                  throw new ApplicationError('forbidden', 'Codex uses host login');
+                return remoteLogin.logout(target.home, target.cli);
+              },
+            }
+          : {}),
         async configureCodex(action, value, pickerToken) {
           const changed =
             action === 'select'
@@ -3093,6 +3160,7 @@ async function startWithProvider(
             : kind === 'kimi'
               ? kimiSetup!.cancel(true)
               : dshSetup!.cancelDshConfigure(true),
+        antigravityLogin: (input, owner) => keySetups.antigravity!.login.run(input, owner),
         configureGemini: (input, kind) => keySetups[kind]!.configure(input, true),
       };
     const { sidechatTitleSettings, outputReviewModels } =
@@ -3113,6 +3181,12 @@ async function startWithProvider(
         authenticateExecutor: async (token: string, agentId: string) =>
           resolveExecutor(await authenticateAccountDetailed(token), agentId),
       }),
+      ...(config.gateway.exposure === 'lan' || config.gateway.exposure === 'trusted-proxy'
+        ? {
+            acceptsAccountToken: (token: string) =>
+              config.accounts.some((a) => sameToken(token, a.token)),
+          }
+        : {}),
       ...(config.gateway.tls ? { iosPush } : {}),
       testDevicePush: iosPush.test,
       ...(dependencies.storageControlToken && storageController
@@ -3403,6 +3477,11 @@ async function startWithProvider(
           : execution && compiler
             ? 'external'
             : 'unconfigured',
+        runtimeMode: localRuntimeMode ? 'local' : 'remote',
+        capabilities: {
+          codexBrowserAuth: Boolean(remoteLogin),
+          modelProviders: true,
+        },
       },
     };
     if (!dependencies.authenticate) {
@@ -3416,6 +3495,7 @@ async function startWithProvider(
           pets: _pets,
           plugins: _plugins,
           canManageInstallations: _canManageInstallations,
+          acceptsAccountToken: _acceptsAccountToken,
           canManageHost: _canManageHost,
           authorizePluginManagement: _authorizePluginManagement,
           localGuestForToken: _localGuestForToken,
@@ -3609,7 +3689,9 @@ async function startWithProvider(
             ['external_login', () => externalLogin?.close()],
             ['workbuddy_setup', () => workBuddySetup?.dispose()],
             ['kimi_setup', () => kimiSetup?.dispose()],
+            ['antigravity_login', () => keySetups.antigravity?.login.dispose()],
             ['dsh_setup', () => dshSetup?.dispose()],
+            ['codex_remote_login', () => remoteLogin?.dispose()],
             ['browser_companion', () => browserConnection?.close() ?? Promise.resolve()],
             ['hub_access', () => remoteAccessManager?.close() ?? Promise.resolve()],
             ['direct_access', () => directAccessManager?.close() ?? Promise.resolve()],

@@ -43,6 +43,15 @@ function createScriptedHarness(overrides = {}) {
   });
 }
 
+test('signed-out ACP discovery returns an empty catalog without caching an error', async () => {
+  const harness = createScriptedHarness({ commandArgs: [fixture, 'acp', '--signed-out'] });
+  try {
+    assert.deepEqual(await harness.listModels(), []);
+  } finally {
+    await harness.dispose();
+  }
+});
+
 async function waitForEvent(handle, predicate) {
   for await (const event of handle.events()) {
     if (predicate(event)) return event;
