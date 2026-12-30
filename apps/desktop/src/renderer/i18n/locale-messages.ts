@@ -1571,6 +1571,7 @@ export const zhCN = {
     'TRAE CLI 已登录，但当前账号没有可用的 CLI 模型或权限。请联系组织管理员确认 TRAE CLI 访问权限。',
   'settings.harnessSettings.usesYourConfiguredKimi':
     '使用服务主机上的 Kimi Code CLI（kimi）及其登录状态和模型。',
+  'settings.harnessSettings.kimiAccount': 'Kimi 账号',
   'settings.harnessSettings.kimiCliMissing':
     '服务主机上未检测到可用的 Kimi Code CLI。可在此安装，或在服务主机安装后点击「重新检测」。',
   'settings.harnessSettings.kimiAuthRequired':
@@ -1594,7 +1595,7 @@ export const zhCN = {
   'settings.harnessSettings.kimiDocsLink': '查看 Kimi Code CLI 文档 ↗',
   'settings.harnessSettings.kimiModelDiscoveryNote':
     '成功列出模型不代表当前账号一定可以发起对话；如首次发送提示授权失败，请检查登录状态和订阅权限。',
-  'settings.harnessSettings.cliInstalled': '{runtime} CLI 已安装。',
+  'settings.harnessSettings.cliInstalled': '{runtime} 已安装。',
   'settings.harnessSettings.antigravitySignIn':
     '可沿用已有登录。如需登录，在服务主机运行 agy acp --login，然后重新检查。',
   'settings.harnessSettings.antigravityApiKeyHint':
@@ -1709,7 +1710,7 @@ export const zhCN = {
     '未能确认更新结果，请重新打开 Runtime 设置核对版本。',
   'settings.harnessSettings.settingUp': '正在接入',
   'settings.harnessSettings.connectedYouCanNowSelect': '已接入，可选择执行器。',
-  'settings.harnessSettings.cliUnavailable': '未找到可用的 {runtime} CLI。请先安装，再点击连接。',
+  'settings.harnessSettings.cliUnavailable': '未找到可用的 {runtime}。请先安装，再点击连接。',
   'settings.harnessSettings.setupIsStillInProgress':
     '接入仍在处理，请稍后重新打开 Runtime 设置查看结果。',
   'settings.harnessSettings.connectionFailed':
@@ -5961,6 +5962,7 @@ export const en = {
     'TRAE CLI is signed in, but this account has no CLI models or access. Ask your organization administrator to confirm TRAE CLI access.',
   'settings.harnessSettings.usesYourConfiguredKimi':
     'Uses Kimi Code CLI (kimi), sign-in state, and models on the service host.',
+  'settings.harnessSettings.kimiAccount': 'Kimi account',
   'settings.harnessSettings.kimiCliMissing':
     'No usable Kimi Code CLI was found on the service host. Install it here or on the service host, then select Check again.',
   'settings.harnessSettings.kimiAuthRequired':
@@ -5984,7 +5986,7 @@ export const en = {
   'settings.harnessSettings.kimiDocsLink': 'View Kimi Code CLI docs ↗',
   'settings.harnessSettings.kimiModelDiscoveryNote':
     'Listing models does not confirm prompt access. If the first message fails with an authorization error, check your sign-in state and subscription.',
-  'settings.harnessSettings.cliInstalled': '{runtime} CLI is installed.',
+  'settings.harnessSettings.cliInstalled': '{runtime} is installed.',
   'settings.harnessSettings.antigravitySignIn':
     'Use your existing sign-in or run agy acp --login on the Runtime host, then click Check again.',
   'settings.harnessSettings.antigravityApiKeyHint':
@@ -6066,9 +6068,9 @@ export const en = {
   'settings.harnessSettings.cliReady':
     '{runtime} is available on the service host. You can select it for this conversation.',
   'settings.harnessSettings.cliMissing':
-    'No usable {runtime} CLI was found on the service host. You can install it here.',
+    'No usable {runtime} was found on the service host. You can install it here.',
   'settings.harnessSettings.cliNeedsAdmin':
-    'No usable {runtime} CLI was found. Ask the service host administrator to install it.',
+    'No usable {runtime} was found. Ask the service host administrator to install it.',
   'settings.harnessSettings.cliProfileUnavailable':
     '{runtime} was found, but its configured profile could not connect. Check the launch command on the service host and try again.',
   'settings.harnessSettings.cliNeedsProfile':
@@ -6117,7 +6119,7 @@ export const en = {
   'settings.harnessSettings.connectedYouCanNowSelect':
     'Connected. You can now select this runtime.',
   'settings.harnessSettings.cliUnavailable':
-    'Could not find a usable {runtime} CLI. Install it, then select Connect.',
+    'Could not find a usable {runtime}. Install it, then select Connect.',
   'settings.harnessSettings.setupIsStillInProgress':
     'Couldn’t confirm the connection. Reopen Runtime settings to check before trying again.',
   'settings.harnessSettings.connectionFailed':
