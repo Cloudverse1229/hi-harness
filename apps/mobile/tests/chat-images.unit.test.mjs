@@ -44,6 +44,10 @@ test('chat renders scoped images in order, loads visible ones and previews cache
   };
   globalThis.chatHost = {
     platform,
+    async setStringAsync(text) {
+      globalThis.chatHost.copied = text;
+      return true;
+    },
     ListRow({ title, onPress }) {
       sheetRows.set(title, onPress);
       return null;
@@ -148,7 +152,7 @@ test('chat renders scoped images in order, loads visible ones and previews cache
     'react-native-gesture-handler': 'export const GestureHandlerRootView=({children})=>children',
     '@gorhom/bottom-sheet': 'export const BottomSheetModalProvider=({children})=>children',
     './AndroidImageZoom': 'export const {AndroidImageZoom}=globalThis.chatHost',
-    'expo-clipboard': 'export {}',
+    'expo-clipboard': 'export const {setStringAsync}=globalThis.chatHost',
     'expo-file-system': `export const File = class {
       write(data,{encoding}) { if(encoding!=='base64')throw Error('expected original bytes');this.data=data;this.exists=true; }
       delete(){ this.exists=false; }
@@ -165,7 +169,7 @@ test('chat renders scoped images in order, loads visible ones and previews cache
     resolve(id, ctx, next) {
       if (!ctx.parentURL?.includes('/mobile/dist/')) return next(id, ctx);
       const mock = id.endsWith('/theme/theme')
-        ? 'export const useTheme=()=>({theme:{colors:{},typography:{},spacing:{}}})'
+        ? 'export const useTheme=()=>({mode:"light",theme:{colors:{},typography:{},spacing:{}}})'
         : id.endsWith('/i18n/locale')
           ? 'export const useLocale=()=>({t:key=>key})'
           : mocks[id];
@@ -239,6 +243,7 @@ test('chat renders scoped images in order, loads visible ones and previews cache
     'After',
     'web',
     'code',
+    'chat.wrapCode',
     `![code](${path})`,
     'notes.pdf',
   ]);
@@ -362,4 +367,12 @@ test('chat renders scoped images in order, loads visible ones and previews cache
   await render(`![missing](${chatInlineImagePath('chat', 'reply', 1)})`);
   assert.ok(output.includes('missing · chat.imageUnavailable'));
   assert.ok(output.includes('common.retry'));
+
+  const code = '  const text = "![code](' + path + ')";  \n\n\t// end\n';
+  await render('~~~ts\n' + code + '\n~~~');
+  const before = calls.length;
+  await click('chat.wrapCode');
+  await click('chat.sheet.copyText');
+  assert.equal(globalThis.chatHost.copied, code);
+  assert.equal(calls.length, before);
 });

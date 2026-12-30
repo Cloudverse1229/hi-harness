@@ -134,6 +134,7 @@ const enMessages = {
   'chat.cancelled': 'Stopped',
   'chat.viewSteps': 'View steps',
   'chat.copied': 'Copied',
+  'chat.wrapCode': 'Wrap lines',
   'chat.fileOnHost':
     'This file is on the Runtime host. Its path can be copied, but no preview is available.',
   'chat.copyPath': 'Copy path',
@@ -631,6 +632,7 @@ const zhMessages: Record<MobileMessageKey, string> = {
   'chat.cancelled': '已中断',
   'chat.viewSteps': '查看过程',
   'chat.copied': '已复制',
+  'chat.wrapCode': '自动换行',
   'chat.fileOnHost': '文件位于 Runtime 主机，暂时无法预览。可以复制路径。',
   'chat.copyPath': '复制路径',
   'chat.copyFailed': '复制失败，请重试。',
