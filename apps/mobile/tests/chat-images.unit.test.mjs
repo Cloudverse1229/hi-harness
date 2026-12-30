@@ -33,7 +33,8 @@ test('chat renders scoped images in order, loads visible ones and previews cache
       await button.onPress();
     });
   let saveResult = 'saved';
-  const saved = [],
+  const copied = [],
+    saved = [],
     alerts = [],
     references = [];
   const photos = {
@@ -44,7 +45,10 @@ test('chat renders scoped images in order, loads visible ones and previews cache
   };
   globalThis.chatHost = {
     platform,
-    copied: [],
+    async setStringAsync(text) {
+      copied.push(text);
+      return true;
+    },
     ListRow({ title, onPress }) {
       sheetRows.set(title, onPress);
       return null;
@@ -149,8 +153,7 @@ test('chat renders scoped images in order, loads visible ones and previews cache
     'react-native-gesture-handler': 'export const GestureHandlerRootView=({children})=>children',
     '@gorhom/bottom-sheet': 'export const BottomSheetModalProvider=({children})=>children',
     './AndroidImageZoom': 'export const {AndroidImageZoom}=globalThis.chatHost',
-    'expo-clipboard':
-      'export async function setStringAsync(text) { globalThis.chatHost.copied.push(text); return true }',
+    'expo-clipboard': 'export const {setStringAsync}=globalThis.chatHost',
     'expo-file-system': `export const File = class {
       write(data,{encoding}) { if(encoding!=='base64')throw Error('expected original bytes');this.data=data;this.exists=true; }
       delete(){ this.exists=false; }
@@ -167,7 +170,7 @@ test('chat renders scoped images in order, loads visible ones and previews cache
     resolve(id, ctx, next) {
       if (!ctx.parentURL?.includes('/mobile/dist/')) return next(id, ctx);
       const mock = id.endsWith('/theme/theme')
-        ? 'export const useTheme=()=>({theme:{colors:{},typography:{},spacing:{}}})'
+        ? 'export const useTheme=()=>({mode:"light",theme:{colors:{},typography:{},spacing:{}}})'
         : id.endsWith('/i18n/locale')
           ? 'export const useLocale=()=>({t:key=>key})'
           : mocks[id];
@@ -238,7 +241,7 @@ test('chat renders scoped images in order, loads visible ones and previews cache
   await t.test('shorter and mismatched fences stay inside a tilde block with CRLF', async () => {
     output.length = 0;
     await render(['~~~~text', '~~~', '````', '~~~~md', '~~~~', 'After'].join('\r\n'));
-    assert.deepEqual(output, ['Agent', 'text', '~~~\n````\n~~~~md', 'After']);
+    assert.deepEqual(output, ['Agent', 'text', 'chat.wrapCode', '~~~\n````\n~~~~md', 'After']);
   });
 
   const example = `![example](${path})`;
@@ -277,30 +280,30 @@ test('chat renders scoped images in order, loads visible ones and previews cache
     await t.test(name, async () => {
       const partial = [open + 'text', ...body.split('\n')].map((line) => quote + line).join('\n');
       const complete = [partial, quote + close, quote + 'After'].join('\n');
-      globalThis.chatHost.copied.length = 0;
+      copied.length = 0;
       await stream(partial);
-      assert.deepEqual(output, ['Agent', 'text', body]);
+      assert.deepEqual(output, ['Agent', 'text', 'chat.wrapCode', body]);
       await stream(complete);
-      assert.deepEqual(output, ['Agent', 'text', body, 'After']);
+      assert.deepEqual(output, ['Agent', 'text', 'chat.wrapCode', body, 'After']);
       await click('chat.sheet.copyText');
-      assert.deepEqual(globalThis.chatHost.copied, [body]);
+      assert.deepEqual(copied, [body]);
 
       output.length = 0;
       buttons.delete('chat.sheet.copyText');
       await render(complete);
-      assert.deepEqual(output, ['Agent', 'text', body, 'After']);
+      assert.deepEqual(output, ['Agent', 'text', 'chat.wrapCode', body, 'After']);
       await click('chat.sheet.copyText');
-      assert.deepEqual(globalThis.chatHost.copied, [body, body]);
+      assert.deepEqual(copied, [body, body]);
     });
   }
 
   await t.test('each quoted fence uses its own column before a lazy continuation', async () => {
     output.length = 0;
-    globalThis.chatHost.copied.length = 0;
+    copied.length = 0;
     await render('> ~~~~text\n>  \t~~~\n  > \t~~~~\n>  \t~~~~\n> After\nTail');
-    assert.deepEqual(output, ['Agent', 'text', ' \t~~~\n\t~~~~', 'After\nTail']);
+    assert.deepEqual(output, ['Agent', 'text', 'chat.wrapCode', ' \t~~~\n\t~~~~', 'After\nTail']);
     await click('chat.sheet.copyText');
-    assert.deepEqual(globalThis.chatHost.copied, [' \t~~~\n\t~~~~']);
+    assert.deepEqual(copied, [' \t~~~\n\t~~~~']);
   });
 
   output.length = 0;
@@ -315,6 +318,7 @@ test('chat renders scoped images in order, loads visible ones and previews cache
     'After',
     'web',
     'code',
+    'chat.wrapCode',
     `![code](${path})`,
     'notes.pdf',
   ]);
@@ -438,4 +442,13 @@ test('chat renders scoped images in order, loads visible ones and previews cache
   await render(`![missing](${chatInlineImagePath('chat', 'reply', 1)})`);
   assert.ok(output.includes('missing · chat.imageUnavailable'));
   assert.ok(output.includes('common.retry'));
+
+  copied.length = 0;
+  const code = '  const text = "![code](' + path + ')";  \n\n\t// end\n';
+  await render('~~~ts\n' + code + '\n~~~');
+  const before = calls.length;
+  await click('chat.wrapCode');
+  await click('chat.sheet.copyText');
+  assert.deepEqual(copied, [code]);
+  assert.equal(calls.length, before);
 });

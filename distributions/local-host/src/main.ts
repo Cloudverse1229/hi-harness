@@ -49,9 +49,16 @@ async function main(
   const [command, directory, resources, nonce, port] = process.argv.slice(2);
   if (!directory || !resources) throw new Error('desktop_host_arguments_required');
   if (command === 'inspect-onboarding-harnesses') {
-    const { claudeCodeLoginCommand, createHarnessInstallations, harnessKinds } = await import(
-      '@hi-harness/runtime-service/harness-installations'
-    );
+    const {
+      claudeCodeLoginCommand,
+      createHarnessInstallations,
+      harnessKinds,
+      kimiLoginCommand,
+      qwenCodeSignInCommand,
+      traeLoginStatus,
+      traeModelStatus,
+      traeSignInCommand,
+    } = await import('@hi-harness/runtime-service/harness-installations');
     const installations = createHarnessInstallations(directory, resources);
     // Codex has its own parallel account scan. All other rows use the same
     // discovery and download estimates as the Runtime settings page.
@@ -64,6 +71,15 @@ async function main(
         if (entry?.unsupportedOpenCode) status.unsupportedOpenCode = entry.unsupportedOpenCode;
         if (kind === 'claude-code' && entry)
           status.claudeCodeLoginCommand = claudeCodeLoginCommand(entry);
+        if (kind === 'qwen-code' && entry)
+          status.qwenCodeSignInCommand = qwenCodeSignInCommand(entry);
+        if (kind === 'trae' && entry) {
+          status.traeSignInCommand = traeSignInCommand(entry);
+          status.traeLoginStatus = await traeLoginStatus(entry);
+          status.traeModelStatus =
+            status.traeLoginStatus === 'signed_in' ? await traeModelStatus(entry) : 'unknown';
+        }
+        if (kind === 'kimi' && entry) status.kimiLoginCommand = kimiLoginCommand(entry);
       }),
     );
     process.stdout.write(JSON.stringify(status));

@@ -164,6 +164,8 @@ export function createUnifiedOutput(options: {
       options.readOutputReplies!(context, candidates[0]!, input.recheck?.messageId, signal);
     return { read, eventAt: candidates[0]!.timestamp };
   }
+  const onOutputError = () =>
+    console.warn('Output processing failed; persisted request retained for reconciliation');
   const outputs = createOutputService({
     digest: {
       main: async (context) => (await conversations.main(context)).conversationId,
@@ -546,16 +548,19 @@ export function createUnifiedOutput(options: {
     },
     changed: (context, origin) =>
       conversations.notifyRunUpdated(context, origin.conversationId, origin.runId),
+    // The shared 8-slot SchedulerClock wakes due outputs; release its slot as soon as the timer
+    // fires so background output reviews only contend on OutputService's own fair review slots.
     schedule(context, key, at, callback) {
       const scheduler = options.scheduler();
       if (!scheduler) throw new ApplicationError('unavailable', 'Output scheduling unavailable');
-      scheduler.clock.schedule(context, key, Date.parse(at), callback);
+      scheduler.clock.schedule(context, key, Date.parse(at), async () => {
+        void callback().catch(onOutputError);
+      });
     },
     cancel(context, key) {
       options.scheduler()?.clock.cancel(context, key);
     },
-    onError: () =>
-      console.warn('Output processing failed; persisted request retained for reconciliation'),
+    onError: onOutputError,
   });
   for (const declaration of builtinOutputDeclarations)
     outputs.register({

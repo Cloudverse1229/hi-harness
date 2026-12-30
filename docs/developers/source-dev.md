@@ -118,11 +118,15 @@ Run `pnpm check` and the tests that cover your change. `pnpm check:full` builds 
 
 The desktop development script checks whether its local runtime is already available. If the port is occupied, identify the existing instance before starting another one.
 
-To check desktop appearance, confirm that Blue is selected on a fresh install. In **Settings → General**, change the accent, switch between light and dark mode, and reopen the app. Check the selected swatch, active sidebar icon, and the chat send and stop buttons. During first-run setup, switch between English and Chinese before submitting a name and again on the Agent screen. Check that the brand stays in place and that the content fades during the switch. On the Goals page, check the space above the heading and below the last starter card in English and Chinese. In a short window, scroll to the last card. Open the assistant panel and check the icon tabs and the text-width underline in both activity and schedule filters. For a pet with gaze frames, move out and back within 250 ms to check that the current pose holds. Check transitions between gaze and idle for stray pixels from adjacent frames. In **Output rules**, change the start and end times and restore the default hours. In **Models**, check the conversation, event handling, and image generation groups, including their pickers and configuration dialogs. Open **Create goal** and verify that focus starts on the heading and that Tab reaches the close button and the form.
+In **Settings → Appearance**, switch themes and try a chat wallpaper. Adjust its opacity and blur, reopen the app, and check that your choices persist. During first-run setup, switch between English and Chinese before submitting a name and again on the runtime selection screen. Check that the brand stays in place and that the content fades during the switch. On the Goals page, check the space above the heading and below the last starter card in English and Chinese. In a short window, scroll to the last card. Open the assistant panel and check the icon tabs and the text-width underline in both activity and schedule filters. For a pet with gaze frames, move out and back within 250 ms to check that the current pose holds. Check transitions between gaze and idle for stray pixels from adjacent frames. In **Output rules**, change the start and end times and restore the default hours. In **Models**, check the conversation, event handling, and image generation groups, including their pickers and configuration dialogs. Open **Create goal** and verify that focus starts on the heading and that Tab reaches the close button and the form.
 
 In **Tasks**, use an agent named Nova and check that the filter, task cards, and task details show **Nova负责** in Chinese and **Assigned to Nova** in English. Select the filter and verify that it shows only agent tasks. Expand a status group and check that goal headings and task cards indent one level at a time. Collapse adjacent status groups and check the spacing around their dividers. In both languages, focus **Search chats** and check for one outer focus ring with a visible text caret.
 
 Open a goal with unread messages. Check that the goal row and the **Conversation** tab both show a red dot until you read the conversation. Select an entry in **Tasks** or **Schedules**. On wide screens, the details should open beside the list. On narrow screens, the details should stay in the same tab. Close the details and check that the list retains its position. In **Tracking rules**, edit a rule and dismiss the dialog with the mouse. Focus should return to the edit button without a ring. Tab navigation should still show the focus indicator.
+
+In a side chat, delay the send request and switch to another chat. The pending message should appear only in the original chat when you return. After confirmation, check that the message appears once and the sending indicator clears. Repeat with a failed request and check that the original chat shows the error.
+
+In a desktop chat, send a multiline message. Press ↑ in the empty composer to restore the last user message as editable text with the cursor at the end. Try both a whole-message quote and a text selection. Verify that ↑ restores the original quote alongside the text without resending the message or reattaching files. Switch chats and check that ↑ only recalls text from the current chat. It should leave an existing draft alone.
 
 ### Desktop pet
 
@@ -172,9 +176,9 @@ For two routine background text updates classified as `digest` before 18:00 on t
 
 ## Verify profile edits
 
-In a test account with a learned preference, open the user profile in the desktop archive. Type a manual note, then edit a preference and save it. The note stays in the editor until you save or cancel it separately. Open a preference to see its source and confirm deletion.
+Open the user profile in the desktop archive with a test account that has a learned preference. Edit the preference and add a note in the same Markdown field. Save and reopen the profile. Check that both changes persist. If another writer changes the file, reload and verify that your draft survives until you explicitly replace the newer version or cancel.
 
-The user profile response includes `profileEntries` when the Runtime can match the generated section of `USER.md` to stored memories. Use the entry ID and the latest record revision for edits. If the section is out of sync, reload before editing.
+The editor saves against the original file text. The Runtime preserves the communication language. New memories can be appended without restoring the previous entries. The profile response still includes `profileEntries` for a matching generated section. Use the memory library to inspect sources, correct a record or delete it.
 
 ## Desktop analytics
 
@@ -193,6 +197,8 @@ Vite development runs and distributions without `hhDesktopAnalytics` skip analyt
 Run `pnpm build:desktop` on the target platform. On macOS, the result is `.runtime/products/hi harness Desktop.app`. The standalone client runs without a system Node.js installation. On Windows x64, install the .NET 10 SDK for the WPF build. The command writes a portable desktop client to `.runtime/products/windows-desktop/`, including Node.js for the WebView transport and desktop companion. Launch `HH.Desktop.Windows.exe` and select a connection file, or pass `--connection <file>`. See [Configuration and data](../reference/config.md) for the connection fields.
 
 The Windows installer starts its own Runtime Service. On first launch, enter a display name to continue with a local account. A desktop account sign-in is optional.
+
+The Windows Runtime looks for the native `codex.exe` in global npm installations, including the platform package under `@openai/codex/node_modules`. It never runs `codex.cmd`. To test manual selection, open **Settings → Runtime → Codex → Choose Codex CLI file** in the installed app with management access. The button remains available with no detected CLI. The Runtime checks the version, companion tools and app server before saving the path. A failed check leaves the current CLI in place. Start a new conversation to use the selected executable while existing tasks finish on the previous one. A client connected to an external Runtime cannot browse local executables.
 
 ## Build and start the Runtime Service
 
