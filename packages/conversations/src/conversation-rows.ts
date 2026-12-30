@@ -57,6 +57,8 @@ export interface Work {
   phase: 'queued' | 'dispatching' | 'submitted' | 'blocked' | 'settled';
   /** Frozen request lives in `conversation-work-requests` until the turn settles. */
   requestRef?: WorkRequestRef;
+  /** Bound re-preparation when a background input changes repeatedly before admission. */
+  refreshedBackground?: true;
   forceFullHistory?: true;
   recoveringAfterRestart?: true;
   attemptId?: string;
@@ -71,6 +73,8 @@ export interface Work {
   outcomeUnconfirmed?: true;
   /** Pre-merge native dispatch has no rehydratable process handle. Never re-submit it. */
   legacyUnresolved?: boolean;
+  /** The old event request supplies execution settings only, never the next prompt. */
+  eventRetryRef?: WorkRequestRef;
 }
 export type Values = {
   'conversation-messages': MessageView;
@@ -238,7 +242,7 @@ export class ConversationRows {
       if (
         entry.unsettled &&
         (entry.value as Work).phase === 'settled' &&
-        (entry.value as Work).requestRef
+        ((entry.value as Work).requestRef || (entry.value as Work).eventRetryRef)
       )
         await deleteWorkRequest(this.tx, entry.id);
       this.changed = true;
